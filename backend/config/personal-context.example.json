@@ -1,0 +1,23 @@
+{
+  "owner": {
+    "timezone": "Asia/Kolkata",
+    "affiliations": ["Work and study affiliations"]
+  },
+  "accounts": {
+    "owner@example.com": {
+      "persona": "Project collaborator",
+      "default_bias": ["calendar", "todo"],
+      "rules": "Prioritize confirmed meetings and deadlines."
+    }
+  },
+  "entities": [
+    {
+      "id": "project:example",
+      "account": "owner@example.com",
+      "kind": "project",
+      "name": "Example project",
+      "aliases": ["project alias"],
+      "summary": "Terms that help the assistant interpret references."
+    }
+  ]
+}

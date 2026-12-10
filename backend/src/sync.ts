@@ -1,0 +1,512 @@
+import { simpleParser } from "mailparser";
+import { accountProviders, config, extractorOrigin } from "./config.js";
+import {
+  account,
+  db,
+  enqueue,
+  enqueueCalendarPublish,
+  saveEvent,
+  setting,
+  setSetting,
+  type Event,
+} from "./store.js";
+import { api, ApiError } from "./providers.js";
+import { hash, invitations } from "./extract.js";
+import { meals } from "./meals.js";
+import { DateTime } from "luxon";
+import { persistMail } from "./mail-context.js";
+import { indexEmbeddings, indexLexical } from "./rag.js";
+import { processAgentMail } from "./pipeline.js";
+import { runProposal } from "./executors.js";
+const gmail = "/gmail/v1/users/me";
+async function ingest(
+  email: string,
+  id: string,
+  raw: string,
+  receivedDate?: Date,
+) {
+  const mail = await simpleParser(Buffer.from(raw, "utf8"), {
+    maxHtmlLengthToParse: 0,
+    skipHtmlToText: true,
+    skipTextToHtml: true,
+  });
+  let foundInvite = false;
+  for (const a of mail.attachments) {
+    if (
+      a.contentType === "text/calendar" ||
+      a.filename?.toLowerCase().endsWith(".ics")
+    ) {
+      foundInvite = true;
+      for (const event of invitations(a.content.toString(), email, id))
+        saveEvent(event);
+    }
+  }
+  const context = persistMail(email, id, mail, receivedDate);
+  indexLexical(context);
+  if (
+    !foundInvite &&
+    !context.verification &&
+    context.sender !== email &&
+    config.OLLAMA_SERVICE_KEY &&
+    (context.body || context.subject || context.attachments.length)
+  )
+    await processAgentMail(context);
+  // Some senders use text/calendar as the whole MIME body (mailparser exposes it as an attachment).
+  db.prepare("INSERT OR IGNORE INTO messages VALUES(?,?)").run(email, id);
+}
+async function gmailMessage(email: string, id: string) {
+  if (
+    db.prepare("SELECT 1 FROM messages WHERE account=? AND id=?").get(email, id)
+  )
+    return;
+  try {
+    const m = await api(
+      email,
+      `${gmail}/messages/${encodeURIComponent(id)}?format=raw`,
+    );
+    if (m.labelIds?.includes("DRAFT")) return;
+    await ingest(
+      email,
+      id,
+      Buffer.from(m.raw, "base64url").toString(),
+      m.internalDate ? new Date(Number(m.internalDate)) : undefined,
+    );
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) return;
+    throw e;
+  }
+}
+async function gmailBackfill(email: string) {
+  let page = "";
+  do {
+    const q = new URLSearchParams({
+      q: `newer_than:${config.INITIAL_SYNC_DAYS}d`,
+      maxResults: "100",
+      ...(page ? { pageToken: page } : {}),
+    });
+    const data = await api(email, `${gmail}/messages?${q}`);
+    for (const m of data.messages ?? []) await gmailMessage(email, m.id);
+    page = data.nextPageToken ?? "";
+  } while (page);
+}
+export async function syncGmail(email: string) {
+  let history = account(email)!.history;
+  for (;;) {
+    const fresh = !history;
+    if (!history) {
+      const profile = await api(email, `${gmail}/profile`);
+      const cursor: unknown = profile.historyId;
+      if (typeof cursor !== "string" || !cursor)
+        throw new Error("Gmail profile did not return a history cursor");
+      await gmailBackfill(email);
+      history = cursor;
+      db.prepare("UPDATE accounts SET history=? WHERE email=?").run(
+        history,
+        email,
+      );
+    }
+    let page = "";
+    let next = history;
+    try {
+      do {
+        const data = await api(
+          email,
+          `${gmail}/history?${new URLSearchParams({ startHistoryId: history, historyTypes: "messageAdded", ...(page ? { pageToken: page } : {}) })}`,
+        );
+        for (const h of data.history ?? [])
+          for (const m of h.messagesAdded ?? [])
+            await gmailMessage(email, m.message.id);
+        next = data.historyId ?? next;
+        page = data.nextPageToken ?? "";
+      } while (page);
+      db.prepare("UPDATE accounts SET history=? WHERE email=?").run(
+        next,
+        email,
+      );
+      break;
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 404)) throw error;
+      db.prepare("UPDATE accounts SET history=NULL WHERE email=?").run(email);
+      if (fresh) throw error;
+      history = null;
+    }
+  }
+  enqueueCalendarPublish();
+}
+export async function syncMicrosoft(email: string) {
+  const folders: string[] = [];
+  async function discover(path: string) {
+    let url = path;
+    do {
+      const page = await api(email, url);
+      for (const folder of page.value ?? []) {
+        folders.push(folder.id);
+        if (folder.childFolderCount)
+          await discover(
+            `/v1.0/me/mailFolders/${encodeURIComponent(folder.id)}/childFolders?$select=id,childFolderCount&$top=100`,
+          );
+      }
+      url = page["@odata.nextLink"] ?? "";
+    } while (url);
+  }
+  await discover("/v1.0/me/mailFolders?$select=id,childFolderCount&$top=100");
+  for (const folder of folders) await syncMicrosoftFolder(email, folder);
+  enqueueCalendarPublish();
+}
+async function syncMicrosoftFolder(email: string, folder: string) {
+  const key = `delta:${email}:${folder}`;
+  const initial = !setting(key);
+  let url =
+    setting(key) ??
+    `/v1.0/me/mailFolders/${encodeURIComponent(folder)}/messages/delta?$select=id,receivedDateTime,isDraft&$top=50`;
+  const cutoff = Date.now() - config.INITIAL_SYNC_DAYS * 86400000;
+  for (;;) {
+    let data: any;
+    try {
+      data = await api(email, url);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 410 && setting(key)) {
+        db.prepare("DELETE FROM settings WHERE key=?").run(key);
+        await syncMicrosoftFolder(email, folder);
+        return;
+      }
+      if (e instanceof ApiError && e.status === 404) return;
+      throw e;
+    }
+    for (const m of data.value ?? []) {
+      if (
+        m["@removed"] ||
+        m.isDraft ||
+        (initial && Date.parse(m.receivedDateTime) < cutoff)
+      )
+        continue;
+      if (
+        db
+          .prepare("SELECT 1 FROM messages WHERE account=? AND id=?")
+          .get(email, m.id)
+      )
+        continue;
+      try {
+        const raw = await api(
+          email,
+          `/v1.0/me/messages/${encodeURIComponent(m.id)}/$value`,
+          {},
+          true,
+        );
+        await ingest(
+          email,
+          m.id,
+          raw,
+          m.receivedDateTime ? new Date(m.receivedDateTime) : undefined,
+        );
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) continue;
+        throw e;
+      }
+    }
+    if (data["@odata.nextLink"]) {
+      url = data["@odata.nextLink"];
+      continue;
+    }
+    if (data["@odata.deltaLink"]) setSetting(key, data["@odata.deltaLink"]);
+    break;
+  }
+}
+export async function syncCalendar(email: string) {
+  let page = "";
+  const staged: any[] = [];
+  const bounds = {
+    timeMin: new Date(Date.now() - 30 * 86400000).toISOString(),
+    timeMax: new Date(Date.now() + 90 * 86400000).toISOString(),
+  };
+  do {
+    const data = await api(
+      email,
+      `/calendar/v3/calendars/primary/events?${new URLSearchParams({ singleEvents: "true", maxResults: "2500", ...bounds, ...(page ? { pageToken: page } : {}) })}`,
+    );
+    staged.push(...(data.items ?? []));
+    page = data.nextPageToken ?? "";
+  } while (page);
+  db.exec("BEGIN");
+  try {
+    db.prepare("DELETE FROM events WHERE account=? AND source='google'").run(
+      email,
+    );
+    for (const e of staged) {
+      const id = hash(`${email}:google:${e.id}`);
+      if (e.status === "cancelled") {
+        db.prepare(
+          "UPDATE events SET status='cancelled',updated=? WHERE id=?",
+        ).run(Date.now(), id);
+        continue;
+      }
+      const start = e.start?.dateTime ?? e.start?.date;
+      const end = e.end?.dateTime ?? e.end?.date;
+      if (!start || !end) continue;
+      saveEvent({
+        id,
+        account: email,
+        source: "google",
+        source_id: e.id,
+        title: e.summary ?? "Untitled event",
+        start: normalize(start),
+        end: normalize(end),
+        status: "confirmed",
+        description: (e.description ?? "").slice(0, 10000),
+        metadata: JSON.stringify({
+          allDay: Boolean(e.start.date && e.end.date),
+        }),
+      });
+    }
+    db.exec("COMMIT");
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+}
+function normalize(value: string) {
+  return new Date(
+    value.length === 10 ? `${value}T00:00:00+05:30` : value,
+  ).toISOString();
+}
+export async function publish() {
+  const email = config.GOOGLE_TARGET_ACCOUNT;
+  if (!email) return;
+  if (!account(email))
+    throw new Error("Connect GOOGLE_TARGET_ACCOUNT to enable publishing");
+  let calendar = setting("assistant_calendar");
+  if (!calendar) {
+    const existing = await api(email, "/calendar/v3/users/me/calendarList");
+    calendar = existing.items?.find(
+      (c: any) => c.description === "Managed by personal-assistant-backend",
+    )?.id;
+    if (!calendar) {
+      const c = await api(email, "/calendar/v3/calendars", {
+        method: "POST",
+        body: JSON.stringify({
+          summary: "Personal Assistant",
+          description: "Managed by personal-assistant-backend",
+          timeZone: "Asia/Kolkata",
+        }),
+      });
+      calendar = c.id;
+    }
+    setSetting("assistant_calendar", calendar!);
+  }
+  const now = new Date();
+  const horizon = new Date(+now + 30 * 86400000);
+  const mealEvents: Event[] = meals(
+    now.toISOString(),
+    horizon.toISOString(),
+  ).map((m) => ({
+    id: hash(m.id),
+    account: null,
+    source: "mess",
+    source_id: m.id,
+    title: m.title,
+    start: m.start!,
+    end: m.end!,
+    status: m.status,
+    description: [...m.items, ...m.common].join("\n"),
+  }));
+  const events = [
+    ...(db
+      .prepare(
+        "SELECT * FROM events WHERE source IN ('invitation','email') AND status IN ('confirmed','cancelled','dismissed')",
+      )
+      .all() as unknown as Event[]),
+    ...mealEvents,
+  ];
+  for (const event of events) {
+    const old = db
+      .prepare("SELECT * FROM exports WHERE event_id=?")
+      .get(event.id) as any;
+    const remote = hash(`assistant:${event.id}`);
+    const fp = hash(JSON.stringify(event));
+    const path = `/calendar/v3/calendars/${encodeURIComponent(calendar!)}/events`;
+    if (event.status === "cancelled" || event.status === "dismissed") {
+      if (old) {
+        try {
+          await api(email, `${path}/${old.remote_id}?sendUpdates=none`, {
+            method: "DELETE",
+          });
+        } catch (e) {
+          if (!(e instanceof ApiError && [404, 410].includes(e.status)))
+            throw e;
+        }
+        db.prepare("DELETE FROM exports WHERE event_id=?").run(event.id);
+      }
+      continue;
+    }
+    if (old?.fingerprint === fp) continue;
+    const allDay = JSON.parse(event.metadata ?? "{}").allDay;
+    const body = {
+      id: remote,
+      summary: event.title,
+      description: event.description,
+      start: allDay
+        ? {
+            date: DateTime.fromISO(event.start)
+              .setZone("Asia/Kolkata")
+              .toISODate(),
+          }
+        : { dateTime: event.start, timeZone: "Asia/Kolkata" },
+      end: allDay
+        ? {
+            date: DateTime.fromISO(event.end)
+              .setZone("Asia/Kolkata")
+              .toISODate(),
+          }
+        : { dateTime: event.end, timeZone: "Asia/Kolkata" },
+      extendedProperties: { private: { assistantEventId: event.id } },
+      transparency: event.source === "mess" ? "transparent" : "opaque",
+    };
+    try {
+      await api(
+        email,
+        old ? `${path}/${remote}?sendUpdates=none` : `${path}?sendUpdates=none`,
+        { method: old ? "PUT" : "POST", body: JSON.stringify(body) },
+      );
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && !old)
+        await api(email, `${path}/${remote}?sendUpdates=none`, {
+          method: "PUT",
+          body: JSON.stringify(body),
+        });
+      else if (e instanceof ApiError && e.status === 404 && old)
+        await api(email, `${path}?sendUpdates=none`, {
+          method: "POST",
+          body: JSON.stringify(body),
+        });
+      else throw e;
+    }
+    db.prepare(
+      "INSERT INTO exports VALUES(?,?,?) ON CONFLICT(event_id) DO UPDATE SET fingerprint=excluded.fingerprint",
+    ).run(event.id, remote, fp);
+  }
+}
+async function rescanText() {
+  const ready = await fetch(new URL("/ready", extractorOrigin), {
+    redirect: "error",
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!ready.ok) throw new Error("Text rescan is waiting for the Ollama model");
+  db.exec("BEGIN");
+  try {
+    db.prepare("DELETE FROM messages").run();
+    db.prepare("UPDATE accounts SET history=NULL").run();
+    db.prepare("DELETE FROM settings WHERE key LIKE 'delta:%'").run();
+    db.prepare(
+      `DELETE FROM events WHERE source='email' AND status='review' AND id NOT IN
+        (SELECT legacy_event_id FROM action_proposals WHERE legacy_event_id IS NOT NULL AND status<>'review')`,
+    ).run();
+    db.prepare("DELETE FROM action_proposals WHERE status='review'").run();
+    schedule();
+    db.prepare(
+      "UPDATE jobs SET available=? WHERE kind IN ('gmail','microsoft')",
+    ).run(Date.now());
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+const busy = { mail: false, calendar: false, action: false };
+export async function work(lane: keyof typeof busy = "mail") {
+  if (busy[lane]) return;
+  busy[lane] = true;
+  try {
+    const job = db
+      .prepare(
+        `SELECT * FROM jobs WHERE available<=? AND locked=0
+          AND (CASE WHEN kind IN ('calendar','publish') THEN 'calendar'
+                    WHEN kind IN ('proposal','rag-feedback') THEN 'action' ELSE 'mail' END)=?
+          ORDER BY kind='rescan-text' DESC, available, id LIMIT 1`,
+      )
+      .get(Date.now(), lane) as any;
+    if (!job) return;
+    db.prepare("UPDATE jobs SET locked=1 WHERE id=?").run(job.id);
+    try {
+      switch (job.kind) {
+        case "gmail":
+          if (accountProviders.get(job.email) === "google")
+            await syncGmail(job.email);
+          break;
+        case "microsoft":
+          if (accountProviders.get(job.email) === "microsoft")
+            await syncMicrosoft(job.email);
+          break;
+        case "rescan-text":
+          await rescanText();
+          break;
+        case "calendar":
+          if (accountProviders.get(job.email) === "google")
+            await syncCalendar(job.email);
+          break;
+        case "renew":
+          // Discard legacy webhook renewal jobs after switching to local polling.
+          break;
+        case "publish":
+          if (job.email === config.GOOGLE_TARGET_ACCOUNT) await publish();
+          break;
+        case "proposal":
+          await runProposal(job.email);
+          break;
+        case "rag-feedback":
+          await indexEmbeddings(job.email, "");
+          break;
+        default:
+          throw new Error("Unknown job type");
+      }
+      const result = db
+        .prepare("DELETE FROM jobs WHERE id=? AND requested=?")
+        .run(job.id, job.requested);
+      if (!result.changes)
+        db.prepare(
+          "UPDATE jobs SET locked=0,available=?,attempts=0,last_error=NULL WHERE id=?",
+        ).run(Date.now(), job.id);
+    } catch (e) {
+      const message = e instanceof Error ? e.message : "Job failed";
+      const cause =
+        e instanceof Error
+          ? (e.cause as NodeJS.ErrnoException | undefined)
+          : undefined;
+      const code = cause?.code;
+      const detail =
+        code && /^[A-Z][A-Z0-9_]+$/.test(code)
+          ? `${message} (${code})`
+          : message;
+      console.error("Job failed", {
+        kind: job.kind,
+        email: job.email,
+        error: detail,
+      });
+      db.prepare(
+        "UPDATE jobs SET locked=0,attempts=attempts+1,last_error=?,available=? WHERE id=?",
+      ).run(
+        detail,
+        Date.now() +
+          Math.min(3600000, 1000 * 2 ** Math.min(job.attempts + 1, 12)),
+        job.id,
+      );
+    }
+  } finally {
+    busy[lane] = false;
+  }
+}
+export function schedule({ immediately = false } = {}) {
+  for (const [email, service] of accountProviders) {
+    if (!account(email)) continue;
+    enqueue(service === "google" ? "gmail" : "microsoft", email);
+    if (service === "google") enqueue("calendar", email);
+  }
+  if (config.GOOGLE_TARGET_ACCOUNT && account(config.GOOGLE_TARGET_ACCOUNT))
+    enqueueCalendarPublish();
+  if (immediately) {
+    db.prepare(
+      `UPDATE jobs SET available=MIN(available, ?)
+      WHERE locked=0 AND kind IN ('gmail','microsoft','calendar','publish')`,
+    ).run(Date.now());
+  }
+}

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta
+      name="description"
+      content="Your local weekly calendar and email review queue."
+    />
+    <title>Personal Assistant</title>
+    <link rel="icon" href="/src/assets/mark.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/src/style.css" />
+    <script type="module" src="/src/app.js"></script>
+  </head>
+  <body>
+    <a class="skip" href="#content">Skip to content</a>
+    <div class="shell">
+      <aside class="sidebar" aria-label="Workspace">
+        <a class="brand" href="#calendar"
+          ><img src="/src/assets/mark.svg" alt="" width="38" height="38" /><span
+            >Personal<br />Assistant</span
+          ></a
+        >
+        <nav class="nav" aria-label="Main navigation">
+          <a data-route="calendar" href="#calendar"
+            ><span data-icon="calendar"></span><span>Calendar</span></a
+          >
+          <a data-route="review" href="#review"
+            ><span data-icon="inbox"></span><span>Review</span
+            ><span id="nav-count" class="nav-count" hidden></span
+          ></a>
+          <a data-route="connections" href="#connections"
+            ><span data-icon="link"></span><span>Connections</span></a
+          >
+        </nav>
+        <div class="sidebar-foot">
+          <span class="local-label"
+            ><span class="dot"></span> Local workspace</span
+          >
+        </div>
+      </aside>
+      <div class="workspace">
+        <header class="topbar">
+          <span class="top-title" id="top-title">Calendar</span>
+          <div class="top-actions">
+            <span class="timezone"
+              ><span data-icon="globe"></span>Asia/Kolkata</span
+            >
+            <button class="button sync" id="sync" type="button" disabled>
+              <span data-icon="sync"></span><span>Sync now</span>
+            </button>
+          </div>
+        </header>
+        <main id="content" tabindex="-1"></main>
+      </div>
+    </div>
+    <div id="notice" class="notice" role="status" hidden></div>
+    <dialog id="event-dialog" aria-labelledby="detail-title"></dialog>
+  </body>
+</html>
