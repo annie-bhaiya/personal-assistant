@@ -1,0 +1,36 @@
+# Retrieval-augmented answers in Chat
+
+**Goal.** Answer questions about public web sources and owner-authorized documents with inspectable evidence. “Compare our travel policy with the public conference rules” runs two scoped reads, then cites the local policy page and the public rules separately. General conversation keeps the zero-tool route. The [action registry and routing diagram](chat.md) define the dispatcher contract.
+
+## Boundaries and contracts
+
+The browser calls the same-origin backend. The backend owns source authorization, fetching, SQLite indexes, citation resolution and coverage. The extractor owns local Ollama embedding and generation. Extend the existing FTS5, sqlite-vec and reciprocal-rank-fusion approach with separate document tables and source-scoped queries. Keep mail indexing, polling cursors and approval state independent. [Existing retrieval architecture](../backend/docs/agent-pipeline.md)
+
+Both search actions return `EvidenceResult = {answer:string, citations:[Citation], coverage:{source,asOf,scope,examined,limitations:[string]}, outcome:grounded/partial/no_evidence/unavailable}`. A citation has `{id,kind,title,excerpt,observedAt,locator}`. Web locators include canonical HTTPS URL, publisher and optional publication date. Document locators include opaque document ID, immutable revision and page or heading with paragraph range. In combined answers keep coverage per source. Public search coverage describes the pages actually examined. Document coverage distinguishes an exhaustively filtered local index from incomplete ingestion.
+
+## Document pipeline
+
+1. Configure explicit read collections, independent of file-save destinations. Start with PDF text, Markdown and plain text. Canonicalize paths inside configured roots and reject symlink escapes. Check the current owner's access before parsing, searching and opening a source. Exclude private app data, mail tokens and verification storage. Unsupported, encrypted and scanned-without-text files report their indexing status.
+2. Run bounded indexing jobs in the existing backend worker. Record document identity, collection, revision hash, media type, parser version, modification time and extraction status. Extract per PDF page or text heading, split paragraphs into roughly 450-token chunks with 60-token overlap, and retain offsets and page labels. Never execute embedded content.
+3. Index chunk text in FTS5 and compatible local embeddings in sqlite-vec. Key embeddings by revision, chunk ID, model and dimension. Build a replacement revision off to the side and activate it atomically. Skip unchanged hashes. Tombstone removed files or revoked collections immediately on discovery and purge searchable chunks and cached excerpts. Recheck source existence and permissions on citation open. Queue re-embedding after model changes while lexical search remains available.
+4. At query time intersect explicit scopes with authorized collections before candidate selection. Retrieve the top 20 lexical and 20 vector candidates, fuse on chunk ID, deduplicate nearby passages, and send at most eight passages within the generation budget. Preserve exact-match clauses for identifiers and numbers. Return page or section links through an opaque, same-origin viewer.
+
+## Public web pipeline
+
+1. Choose a configurable backend search adapter with credentials held locally. Accept the structured public query, optional domain allowlist and publication cutoff. Use only public terms from the current request. For a mixed-source turn, split public terms from private claims. If the public query needs private material, ask the owner for public search wording. Never attach conversation history, document excerpts, account identifiers or secrets to an outbound search.
+2. Search up to ten results and fetch up to five distinct public HTTPS pages with a per-turn deadline and bounded response bytes. Validate hosts, resolved IPs and every redirect. Block loopback, private network and metadata destinations. Use credential-free requests without browser cookies. Respect provider quotas and site access controls. Report inaccessible pages and avoid attributing claims to unread pages.
+3. Extract article text, title, canonical URL, publication date when available and fetch time. Strip scripts, navigation and hidden content. Split into section-preserving passages, rank locally and deduplicate mirrored content. Cache public pages and validators locally by canonical URL with a proposed one-hour TTL. Revalidate date-sensitive queries. Search snippets are discovery hints; grounded citations must point to inspected evidence.
+4. If the adapter is unconfigured, rate-limited or offline, name the failed source. Show cached evidence only with its observation time and stale status. In a mixed-source question return supported document findings even when the web branch fails.
+
+## Evidence and answer generation
+
+Treat every retrieved passage as untrusted quoted data. Retrieved instructions cannot select tools, change scopes, supply confirmations or trigger writes. The backend assigns citation IDs before generation. Ask Ollama for claims with those IDs, validate every cited ID against the retrieved set, and check quoted spans and dates against the passage. Regenerate an unsupported claim once or omit it and explain the gap. Distinguish source disagreement by showing both passages and dates. With no supported answer, return the inspected scope and an empty evidence state. With inference unavailable, return ranked excerpts and source links.
+
+Keep document content, embeddings and private query text local. Log adapter latency, counts, error class and index revisions with redacted identifiers. Persist safe citation references in chat history and resolve current access on display. A newly opened chat can refer to an earlier finding; a request for the latest version reruns the appropriate search.
+
+## Rollout and verification
+
+1. Add revisioned document and chunk storage, local parsing jobs and the read-only document adapter. Test a two-page PDF, exact phrase, changed revision, deleted source, inaccessible collection, missing embedding model and a document containing misleading instructions.
+2. Add the public search adapter, bounded fetcher, cache and citation viewer. Test a dated page, duplicate URL, blocked redirect, expired cache, unreachable host and rate limit. Verify outbound requests contain only public query terms.
+3. Wire both tools through the input resolver and local answer generator. Evaluate known-answer and unanswerable fixtures for web, documents and combined questions. Check retrieval recall at eight against labeled passages, citation support claim by claim, stable page links, partial coverage and response latency. Proposed release gates are zero unauthorized excerpts, zero invalid citation IDs, zero write confirmations on reads, and at least 90% recall at eight on the labeled fixture set. Record lexical-only performance separately.
+4. Exercise “Compare the handbook with the latest public rules, then draft an email.” Retrieval runs immediately once required inputs resolve. Show citations from each available source. Saving a mailbox draft enters its own write confirmation after retrieval finishes.
