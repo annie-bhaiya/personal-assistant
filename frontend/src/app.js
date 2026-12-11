@@ -70,6 +70,9 @@ const state = {
   proposalError: "",
   todos: [],
   organizationMail: null,
+  verification: null,
+  verificationError: false,
+  mailSort: [],
   organizationMailError: false,
   events: [],
   jobs: [],
@@ -224,7 +227,9 @@ async function refresh({ quiet = false } = {}) {
     "proposals",
     "todos",
     "organization-mail",
+    "mail-sorter",
   ];
+  if (state.route === "review") jobs.push("verification");
   state.error = "";
   const pending = jobs.map(async (path, index) => {
     try {
@@ -244,7 +249,11 @@ async function refresh({ quiet = false } = {}) {
         state.proposals = result;
         state.proposalError = "";
       } else if (index === 6) state.todos = result;
-      else {
+      else if (index === 8) state.mailSort = result;
+      else if (index === 9) {
+        if (state.route === "review") state.verification = result;
+        state.verificationError = false;
+      } else {
         state.organizationMail = result;
         state.organizationMailError = false;
       }
@@ -257,7 +266,10 @@ async function refresh({ quiet = false } = {}) {
       else if (index === 5)
         state.proposalError = "Proposals could not load. Try again.";
       else if (index === 7) state.organizationMailError = true;
-      else state.error = "Some dashboard data could not refresh. Try again.";
+      else if (index === 9) {
+        state.verification = null;
+        state.verificationError = true;
+      } else state.error = "Some dashboard data could not refresh. Try again.";
     } finally {
       if (version === requestVersion) {
         state.loaded = true;
@@ -718,7 +730,7 @@ function extractorStatus() {
     case "ready":
       return statusBadge("Ready");
     case "model-missing":
-      return statusBadge("Model missing", "warning");
+      return statusBadge("No chat models installed", "warning");
     case "disabled":
       return statusBadge("Disabled", "neutral");
     case "unavailable":
@@ -1167,28 +1179,69 @@ function organizationMailPanels() {
     [...data.account_actions, ...data.unassigned],
     (row) => row.organization,
   );
+  const today = dateKey.format(new Date());
   return [
-    panel("OTPs and verification", [
-      h(
-        "p",
-        { class: "review-row" },
-        data.otp_count + " flagged · Codes and links stay in your mailbox.",
-      ),
-      list(data.recent_otp, "No verification mail flagged.", (row) =>
-        h(
-          "li",
-          { class: "review-row" },
-          h("h3", {}, row.organization),
-          h(
+    panel(
+      "OTPs and verification",
+      state.verificationError
+        ? h(
             "p",
-            {},
-            format(fullDate, row.received_at) +
-              " · " +
-              format(clock, row.received_at),
+            { class: "inline-error" },
+            "Verification mail could not load. ",
+            button("Retry", () => void refresh()),
+          )
+        : list(
+            state.verification?.filter(
+              (row) => dateKey.format(new Date(row.received_at)) === today,
+            ) || [],
+            state.verification
+              ? "No verification mail today."
+              : "Loading today’s verification mail…",
+            (row) =>
+              h(
+                "li",
+                { class: "review-row" },
+                h("h3", {}, row.organization),
+                h(
+                  "p",
+                  {},
+                  format(fullDate, row.received_at) +
+                    " · " +
+                    format(clock, row.received_at),
+                ),
+                row.code &&
+                  h(
+                    "div",
+                    { class: "verification-actions" },
+                    h("strong", { class: "verification-code" }, row.code),
+                    button("Copy code", async () => {
+                      try {
+                        await navigator.clipboard.writeText(row.code);
+                        showNotice("Code copied.");
+                      } catch {
+                        showNotice(
+                          "Could not copy the code. Select it to copy manually.",
+                        );
+                      }
+                    }),
+                  ),
+                row.link &&
+                  h(
+                    "a",
+                    {
+                      class: "text-link",
+                      href: row.link,
+                      target: "_blank",
+                      rel: "noopener noreferrer",
+                    },
+                    "Open confirmation link",
+                  ),
+                !row.code &&
+                  !row.link &&
+                  h("p", {}, "No code or confirmation link available yet."),
+              ),
           ),
-        ),
-      ),
-    ]),
+    ),
     panel(
       "Account actions",
       list(
@@ -1225,6 +1278,7 @@ function organizationMailPanels() {
 
 function reviewPage() {
   const suggestions = calendarReview();
+  const sorting = state.busy.has("mail-sorter");
   return h(
     "div",
     {},
@@ -1233,6 +1287,63 @@ function reviewPage() {
       "Check email evidence and approve the actions you want the assistant to take.",
     ),
     proposalPanel(),
+    h(
+      "section",
+      { class: "full-panel" },
+      h(
+        "div",
+        { class: "panel-head" },
+        h("h2", {}, "Mail sorter"),
+        h(
+          "div",
+          { class: "mail-sort-actions" },
+          h("span", { class: "count" }, state.mailSort.length),
+          state.mailSort.length > 0 &&
+            button("Remove all", () => void removeAllSortedMail(), {
+              disabled: sorting,
+              "data-focus": "mail-sort-remove-all",
+            }),
+        ),
+      ),
+      state.mailSort.length
+        ? state.mailSort.map((mail) =>
+            h(
+              "div",
+              { class: "connection-row" },
+              h(
+                "div",
+                {},
+                h("strong", {}, mail.subject || "(No subject)"),
+                h("p", {}, mail.sender + " → " + mail.account_email),
+                h("p", {}, mail.excerpt),
+                mail.status === "needs_access" &&
+                  h(
+                    "p",
+                    {},
+                    "Update mailbox permissions in Connections, then retry.",
+                  ),
+              ),
+              ...["Keep", "Trash"].map((label) =>
+                button(
+                  label,
+                  async () => {
+                    try {
+                      await api("mail-sorter/" + encodeURIComponent(mail.id), {
+                        method: "POST",
+                        body: JSON.stringify({ decision: label.toLowerCase() }),
+                      });
+                      await refresh();
+                    } catch (error) {
+                      showNotice(error.message);
+                    }
+                  },
+                  { disabled: sorting },
+                ),
+              ),
+            ),
+          )
+        : h("p", { class: "empty" }, "No mail awaiting a sorting decision."),
+    ),
     organizationMailPanels(),
     h(
       "section",
@@ -1324,6 +1435,37 @@ function reviewPage() {
   );
 }
 
+async function removeAllSortedMail() {
+  if (state.busy.has("mail-sorter")) return;
+  const ids = state.mailSort.map(({ id }) => id);
+  if (
+    !ids.length ||
+    !window.confirm(
+      `Move ${ids.length} ${ids.length === 1 ? "message" : "messages"} from Mail sorter to Trash?`,
+    )
+  )
+    return;
+  state.busy.add("mail-sorter");
+  render();
+  try {
+    const { queued } = await api("mail-sorter", {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    });
+    showNotice(
+      queued
+        ? `Queued ${queued} ${queued === 1 ? "message" : "messages"} for Trash.`
+        : "These messages have already been reviewed.",
+    );
+    await refresh();
+  } catch (error) {
+    showNotice(error.message || "Could not queue these messages for Trash.");
+  } finally {
+    state.busy.delete("mail-sorter");
+    render();
+  }
+}
+
 async function decide(event, status) {
   if (state.busy.has(event.id)) return;
   state.busy.add(event.id);
@@ -1362,14 +1504,74 @@ async function decide(event, status) {
 }
 
 const jobNames = {
+  "sort-trash": "Move mail to Trash",
+  "agent-mail": "Mail analysis",
   gmail: "Gmail sync",
   microsoft: "Outlook sync",
   calendar: "Calendar sync",
   publish: "Calendar publishing",
   "rescan-text": "Mail rescan",
 };
+function ollamaModelSelector() {
+  const extractor = state.status?.extractor;
+  const models = extractor?.models || [];
+  const preferred = extractor?.preferredModel || "";
+  if (!models.length) return null;
+  const busy = state.busy.has("ollama-model");
+  const select = h(
+    "select",
+    {
+      id: "ollama-model",
+      "data-focus": "ollama-model",
+      disabled: busy,
+      "aria-describedby": "ollama-active-model",
+    },
+    h("option", { value: "" }, "Automatic"),
+    preferred &&
+      !models.includes(preferred) &&
+      h(
+        "option",
+        { value: preferred, disabled: true },
+        preferred + " (unavailable)",
+      ),
+    models.map((model) => h("option", { value: model }, model)),
+  );
+  select.value = preferred;
+  select.addEventListener("change", async () => {
+    state.busy.add("ollama-model");
+    try {
+      select.disabled = true;
+      await api("ollama/model", {
+        method: "PUT",
+        body: JSON.stringify({ model: select.value || null }),
+      });
+      await refresh();
+      showNotice("Ollama model updated.");
+    } catch (error) {
+      showNotice(error.message || "Could not update the Ollama model.");
+    } finally {
+      state.busy.delete("ollama-model");
+      render();
+    }
+  });
+  return h(
+    "div",
+    { class: "ollama-model-field" },
+    h("label", { for: "ollama-model" }, "Chat model"),
+    select,
+    h("p", { id: "ollama-active-model" }, "Active: " + extractor.model),
+  );
+}
+
 function connections() {
-  const failures = state.jobs.filter((job) => job.last_error);
+  const activeJobs = state.jobs.filter((job) => !job.reconnectRequired);
+  const failures = activeJobs.filter((job) => job.last_error);
+  const pausedJobs = state.jobs.length - activeJobs.length;
+  const activity = [
+    activeJobs.length - failures.length + " queued or processing",
+    failures.length + " retrying",
+  ];
+  if (pausedJobs) activity.push(pausedJobs + " paused for reconnect");
   return h(
     "div",
     {},
@@ -1387,8 +1589,14 @@ function connections() {
           h("span", { class: "count" }, state.accounts.length),
         ),
         state.accounts.length
-          ? state.accounts.map((item) =>
-              h(
+          ? state.accounts.map((item) => {
+              const action = item.reconnectRequired
+                ? "Reconnect"
+                : item.gmailPermissionsUpdateRequired ||
+                    item.mailPermissionsUpdateRequired
+                  ? "Update permissions"
+                  : "Connect";
+              return h(
                 "div",
                 { class: "connection-row" },
                 h(
@@ -1400,14 +1608,19 @@ function connections() {
                     {},
                     item.provider === "google" ? "Google" : "Microsoft Outlook",
                   ),
+                  item.reconnectRequired &&
+                    h("p", {}, "Sync is paused until you sign in again."),
                 ),
-                item.connected
+                item.connected &&
+                  !item.gmailPermissionsUpdateRequired &&
+                  !item.mailPermissionsUpdateRequired
                   ? statusBadge("Connected")
-                  : button("Connect", () => void connectAccount(item), {
-                      "aria-label": "Connect " + item.email,
+                  : button(action, () => void connectAccount(item), {
+                      "aria-label": action + " " + item.email,
+                      "data-focus": "connect:" + item.email,
                     }),
-              ),
-            )
+              );
+            })
           : h(
               "p",
               { class: "empty" },
@@ -1424,13 +1637,7 @@ function connections() {
           h(
             "div",
             { class: "connection-row" },
-            h(
-              "div",
-              {},
-              h("strong", {}, "Ollama"),
-              state.status?.extractor.model &&
-                h("p", {}, state.status.extractor.model),
-            ),
+            h("div", {}, h("strong", {}, "Ollama"), ollamaModelSelector()),
             extractorStatus(),
           ),
           h(
@@ -1494,12 +1701,7 @@ function connections() {
             h(
               "p",
               {},
-              state.loaded
-                ? state.jobs.length +
-                    " queued or processing · " +
-                    failures.length +
-                    " retrying"
-                : "Loading sync activity…",
+              state.loaded ? activity.join(" · ") : "Loading sync activity…",
             ),
           ),
           failures.map((job) =>
@@ -1582,6 +1784,7 @@ function focusReviewLink() {
 function routeChange() {
   const requested = location.hash.slice(1).split("/")[0];
   state.route = Object.hasOwn(routes, requested) ? requested : "calendar";
+  if (state.route !== "review") state.verification = null;
   render();
   if (!location.hash.includes("/")) {
     window.scrollTo(0, 0);
@@ -1594,7 +1797,10 @@ document.querySelector(".skip").addEventListener("click", (event) => {
   main.focus();
 });
 sync.addEventListener("click", () => void queue("sync", "Sync queued."));
-window.addEventListener("hashchange", routeChange);
+window.addEventListener("hashchange", () => {
+  routeChange();
+  if (state.route === "review") void refresh({ quiet: true });
+});
 setInterval(() => {
   if (!document.hidden) void refresh({ quiet: true });
 }, 60000);

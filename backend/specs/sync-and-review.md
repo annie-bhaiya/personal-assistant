@@ -7,5 +7,6 @@
 - Publish confirmed invitations and approved calendar suggestions into the separate Personal Assistant calendar owned by `GOOGLE_TARGET_ACCOUNT`. Use stable Google event IDs, omit attendees, and set `sendUpdates=none`.
 - Require owner approval before executing model proposals. A saved edit leaves the proposal pending. Revalidate policy at execution time. Keep raw email content separate from model instructions and validate proposal evidence, citations, timestamps, and destination constraints.
 - Keep retryable jobs durable. Resume after a restart and preserve confirmed or dismissed events during a text rescan. Wait for the extraction service to report model readiness before resetting recent-mail cursors.
+- Pause Gmail, Calendar sync, and Calendar publishing for the affected mailbox when Google rejects its refresh token. Resume pending work after successful consent and keep the saved cursors and publication records.
 
 See [backend architecture](../docs/architecture.md) and [email agent and local retrieval](../docs/agent-pipeline.md).

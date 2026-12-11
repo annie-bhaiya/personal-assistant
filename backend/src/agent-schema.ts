@@ -15,6 +15,14 @@ export function initializeAgentStorage(db: DatabaseSync) {
       current_turn_text TEXT NOT NULL, quoted_history_text TEXT NOT NULL, attachments_json TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_email_thread ON email_messages(account_email,thread_id,received_at);
+    CREATE TABLE IF NOT EXISTS verification_details (
+      message_id TEXT PRIMARY KEY REFERENCES email_messages(id) ON DELETE CASCADE,
+      payload TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS mail_sort (
+      message_id TEXT PRIMARY KEY REFERENCES email_messages(id) ON DELETE CASCADE,
+      status TEXT NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_email_rfc ON email_messages(account_email,rfc_message_id);
     CREATE TABLE IF NOT EXISTS mail_sender_identity (
       message_id TEXT PRIMARY KEY REFERENCES email_messages(id) ON DELETE CASCADE,

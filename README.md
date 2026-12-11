@@ -32,7 +32,7 @@ scripts/development/setup.sh
 scripts/development/start.sh
 ```
 
-Open [the development dashboard](http://127.0.0.1:5173/). The script starts both servers in watch mode and stops them together when you press Ctrl+C or either watch command exits. Vite proxies to the native backend port configured by `PORT`, which defaults to 3000. See [backend setup](backend/README.md) for native Ollama.
+Open [the development dashboard](http://127.0.0.1:5173/). The launcher starts or reuses local Ollama and the extractor before starting both watch servers. Install the Ollama CLI in Linux or WSL for automatic startup. Ctrl+C stops processes started by this launcher. Vite proxies to the native backend port configured by `PORT`, which defaults to 3000. See [backend operations](backend/docs/operations.md) for model downloads.
 
 ## Run checks
 

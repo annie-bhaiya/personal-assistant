@@ -8,7 +8,12 @@ import {
   saveEvent,
   unseal,
 } from "./store.js";
-import { api, ApiError, provider } from "./providers.js";
+import {
+  api,
+  ApiError,
+  provider,
+  ReconnectRequiredError,
+} from "./providers.js";
 import { getProposal, sourceMail, calendarEvent } from "./proposals.js";
 import {
   fileRoots,
@@ -284,6 +289,10 @@ export async function runProposal(id: string) {
       throw error;
     }
   } catch (error) {
+    if (error instanceof ReconnectRequiredError) {
+      finish("failed", null, error.message);
+      return;
+    }
     const rejected =
       error instanceof ProposalError ||
       (error instanceof ApiError &&

@@ -70,19 +70,26 @@ export async function processAgentMail(mail: AgentMail) {
     ? routed.retrieval_queries
     : [mail.subject || mail.body.slice(0, 150)].filter(Boolean);
   const memory = await retrieve(mail, queries);
-  const results = await Promise.allSettled(
-    domains.map(async (domain) => {
-      const context = {
-        ...liveContext(mail, domain, memory),
-        ...workspaceContext(domain),
-        sender,
-      };
-      const output = specialistSchema(domain).parse(
-        await agentRequest("/agent", { ...common, stage: domain, context }),
-      );
-      return { domain, context, output };
-    }),
-  );
+  const runSpecialist = async (domain: (typeof domains)[number]) => {
+    const context = {
+      ...liveContext(mail, domain, memory),
+      ...workspaceContext(domain),
+      sender,
+    };
+    const output = specialistSchema(domain).parse(
+      await agentRequest("/agent", { ...common, stage: domain, context }),
+    );
+    return { domain, context, output };
+  };
+  const results: PromiseSettledResult<
+    Awaited<ReturnType<typeof runSpecialist>>
+  >[] = [];
+  for (let start = 0; start < domains.length; start += 2)
+    results.push(
+      ...(await Promise.allSettled(
+        domains.slice(start, start + 2).map(runSpecialist),
+      )),
+    );
   db.exec("BEGIN");
   try {
     for (const result of results) {
@@ -111,6 +118,9 @@ export async function processAgentMail(mail: AgentMail) {
     db.exec("ROLLBACK");
     throw error;
   }
-  if (results.some((result) => result.status === "rejected"))
-    throw new Error("One or more mail specialists will retry");
+  const failed = domains.filter(
+    (_, index) => results[index].status === "rejected",
+  );
+  if (failed.length)
+    throw new Error("Mail specialists will retry: " + failed.join(", "));
 }

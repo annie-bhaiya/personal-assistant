@@ -21,7 +21,11 @@ Use the [backend environment template](../.env.example) to find the settings, th
    GOOGLE_TARGET_ACCOUNT=calendar@example.com
    ```
 
-The backend requests Gmail read access and the Google Calendar access needed to read primary events and publish to an app-managed calendar. Google may expire refresh tokens for external apps in Testing. If access expires, reconnect the mailbox. [Google OAuth for web apps](https://developers.google.com/identity/protocols/oauth2/web-server) · [Google token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)
+The backend requests `gmail.modify` for reading, composing, sending, and moving messages to Trash. For development that requires permanent deletion, set `GMAIL_ALLOW_PERMANENT_DELETE=1` in `backend/.env` to request `https://mail.google.com/`. The backend also requests the Google Calendar scopes needed to read primary events and publish to the app-managed calendar. [Gmail OAuth scopes](https://developers.google.com/workspace/gmail/api/auth/scopes)
+
+After changing the requested permissions, restart the app and choose **Update permissions** or **Reconnect** in Connections. Each mailbox needs fresh consent even if the scopes are already configured in Google Cloud.
+
+When Google rejects a refresh token, the app pauses Gmail and Calendar work for that mailbox and resumes after you reconnect. Google's refresh tokens for external apps in Testing expire after seven days with these scopes. Check the Google Auth Platform publishing status if accounts repeatedly lose access. [Google token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)
 
 ## Microsoft
 
@@ -32,7 +36,7 @@ The backend requests Gmail read access and the Google Calendar access needed to 
    http://localhost:3000/oauth/microsoft/callback
    ```
 
-3. Add delegated Microsoft Graph permissions **User.Read** and **Mail.Read**. The app also requests `offline_access`, `openid`, and `email`. Ask your tenant administrator for consent if required.
+3. Add delegated Microsoft Graph permissions **User.Read** and **Mail.ReadWrite**. The mail sorter uses this grant to move inbox mail to Deleted Items. Use **Update permissions** in Connections for existing accounts.
 4. Create a client secret under Certificates & secrets. Use the secret **Value** and set your tenant and comma-separated mailbox list. The `common` tenant works for registrations that support the corresponding account types.
 
    ```dotenv

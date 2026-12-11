@@ -124,8 +124,85 @@ export function hasVerificationSecret(
     );
   return (
     (otpSubject.test(subject) || otpWords.test(text)) &&
-    (secret.test(text) || link)
+    (secret.test(text) ||
+      link ||
+      Boolean(verificationDetails(subject, body, html).link))
   );
+}
+
+export function verificationDetails(
+  subject: string,
+  body: string,
+  html: string,
+) {
+  html = html
+    .slice(0, 60000)
+    .replace(/<blockquote\b[^>]*>[\s\S]*?<\/blockquote\s*>/gi, "")
+    .replace(/<[^>]+class\s*=\s*["'][^"']*\bgmail_quote\b[\s\S]*$/i, "");
+  const text = [subject, body || organizationEmailText(html)]
+    .join("\n")
+    .replace(/https?:\/\/[^\s<>"']+/gi, "");
+  const codes = [
+    ...text.matchAll(/\b([A-Z0-9]{4,10}(?:-[A-Z0-9]{3,8}){0,2})\b/g),
+  ]
+    .map((match) => match[1])
+    .filter((value) => /\d/.test(value) && !/^(?:19|20)\d\d$/.test(value));
+  const labeled = text.match(
+    /\b(?:code|otp|pin|passcode)\s*(?:is\b\s*|[:=]\s*|\n\s*)([A-Z0-9]{4,10}(?:-[A-Z0-9]{3,8}){0,2})\b/i,
+  )?.[1];
+  const uniqueCodes = [...new Set(codes)];
+  const code =
+    labeled && /\d/.test(labeled)
+      ? labeled
+      : uniqueCodes.length === 1
+        ? uniqueCodes[0]
+        : null;
+
+  const action =
+    /\b(?:confirm(?:ation)?|verify|verification|activate|activation|sign[ -]?in|log[ -]?in)\b/i;
+  const anchors = [
+    ...html.matchAll(
+      /<a\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a\s*>/gi,
+    ),
+  ];
+  const rawLinks = anchors
+    .filter((anchor) => action.test(organizationEmailText(anchor[4])))
+    .map((anchor) => anchor[1] || anchor[2] || anchor[3]);
+  if (
+    !rawLinks.length &&
+    /\b(?:confirmation|verification|activation) link\b/i.test(subject)
+  )
+    rawLinks.push(
+      ...anchors
+        .filter((anchor) =>
+          /^(?:click here|continue|open link)$/i.test(
+            organizationEmailText(anchor[4]).trim(),
+          ),
+        )
+        .map((anchor) => anchor[1] || anchor[2] || anchor[3]),
+    );
+  if (!rawLinks.length && action.test(subject + "\n" + body))
+    rawLinks.push(
+      ...(body.match(/https:\/\/[^\s<>"']+/gi) ?? []).map((url) =>
+        url.replace(/[.,)>]+$/, ""),
+      ),
+    );
+  const links = new Set(
+    rawLinks.flatMap((raw) => {
+      try {
+        const url = new URL(raw.replace(/&amp;|&#38;|&#x26;/gi, "&"));
+        return url.protocol === "https:" &&
+          !url.username &&
+          !url.password &&
+          url.href.length <= 4096
+          ? [url.href]
+          : [];
+      } catch {
+        return [];
+      }
+    }),
+  );
+  return { code, link: links.size === 1 ? [...links][0] : null };
 }
 
 export function replyEligible(mail: {

@@ -12,6 +12,7 @@
     "connect": "node scripts/connect-account.mjs",
     "events": "node scripts/events.mjs",
     "assistant": "node scripts/run-backend.mjs assistant",
+    "assistant:dev": "node scripts/run-backend.mjs assistant:dev",
     "rescan-text": "node scripts/rescan-text.mjs",
     "mcp": "node scripts/mcp-agent.mjs"
   },

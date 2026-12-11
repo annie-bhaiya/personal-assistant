@@ -8,14 +8,14 @@ To use another host port, set `PA_PORT` in `backend/.env`. Compose derives its c
 
 ## Models
 
-Use Ollama inside the running stack to download the default calendar, router, and embedding models.
+Use Ollama inside the running stack to download a chat model and an embedding model.
 
 ```sh
 docker compose --env-file backend/.env exec ollama ollama pull qwen3:4b-instruct
 docker compose --env-file backend/.env exec ollama ollama pull nomic-embed-text
 ```
 
-If you override model settings, pull the configured models instead. See [email agent and local retrieval](../backend/docs/agent-pipeline.md) for optional specialists. Check model readiness in Connections or at [the status endpoint](http://localhost:3000/api/status).
+Connections discovers installed local chat models and lets you select one. Check model readiness in Connections or at [the status endpoint](http://localhost:3000/api/status).
 
 ## State and local configuration
 

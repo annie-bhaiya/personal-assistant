@@ -50,11 +50,6 @@ services:
       OLLAMA_SERVICE_HOST: 0.0.0.0
       OLLAMA_SERVICE_PORT: "3001"
       OLLAMA_URL: http://ollama:11434
-      OLLAMA_MODEL: ${OLLAMA_MODEL:-}
-      OLLAMA_ROUTER_MODEL: ${OLLAMA_ROUTER_MODEL:-}
-      OLLAMA_CALENDAR_MODEL: ${OLLAMA_CALENDAR_MODEL:-}
-      OLLAMA_CODER_MODEL: ${OLLAMA_CODER_MODEL:-}
-      OLLAMA_REPLY_MODEL: ${OLLAMA_REPLY_MODEL:-}
     volumes:
       - ./backend/config:/app/config:ro
     init: true

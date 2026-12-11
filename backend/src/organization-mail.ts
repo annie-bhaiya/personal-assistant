@@ -2,6 +2,7 @@ import { matchesEvidence, type Operation } from "./agent-types.js";
 import type { AgentMail } from "./mail-context.js";
 import { hasAccountAction } from "./mail-triage.js";
 import { db } from "./store.js";
+import { verificationDay } from "./verification-mail.js";
 
 export function storeAccountActions(mail: AgentMail, operations: Operation[]) {
   if (mail.senderKind !== "organization" || !mail.organization) return;
@@ -77,18 +78,19 @@ export function storeAccountActions(mail: AgentMail, operations: Operation[]) {
 }
 
 export function organizationMailSummary() {
-  const counts = db
-    .prepare(
-      "SELECT category,count(*) AS count FROM organization_mail_flags GROUP BY category",
-    )
-    .all();
+  const day = verificationDay();
   return {
-    otp_count: counts.find((row) => row.category === "otp")?.count ?? 0,
+    otp_count:
+      db
+        .prepare(
+          "SELECT count(*) AS count FROM organization_mail_flags WHERE category='otp' AND received_at>=? AND received_at<?",
+        )
+        .get(...day)?.count ?? 0,
     recent_otp: db
       .prepare(
-        "SELECT organization,received_at FROM organization_mail_flags WHERE category='otp' ORDER BY received_at DESC LIMIT 20",
+        "SELECT organization,received_at FROM organization_mail_flags WHERE category='otp' AND received_at>=? AND received_at<? ORDER BY received_at DESC LIMIT 20",
       )
-      .all(),
+      .all(...day),
     account_actions: db
       .prepare(
         "SELECT organization,MIN(account_identifier) AS account_identifier,count(*) AS count,max(received_at) AS last_received_at FROM organization_mail_flags WHERE category='account_action' AND account_key<>'' GROUP BY organization,account_key ORDER BY organization,count DESC,account_key",

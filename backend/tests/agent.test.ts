@@ -38,6 +38,8 @@ const { indexLexical, indexEmbeddings, retrieve, liveContext } =
 const { stageProposal, decideProposal, getProposal, listProposals } =
   await import("../src/proposals.js");
 const { processAgentMail } = await import("../src/pipeline.js");
+const { classifySort, sortIncoming, trashSortedMessage } =
+  await import("../src/mail-sorter.js");
 const { agentMessages } = await import("../src/agent-prompts.js");
 const { runProposal } = await import("../src/executors.js");
 const { app } = await import("../src/server.js");
@@ -83,6 +85,204 @@ after(async () => {
   await new Promise<void>((resolve) => listener.close(() => resolve()));
   db.close();
   rmSync(scratch, { recursive: true, force: true });
+});
+
+test("sorter policy keeps protected topics and personal asks and reviews uncertain mail", () => {
+  const cases = [
+    ["Seminar on yoga", "All are invited", "trash"],
+    ["Flash sale", "Shop now", "trash"],
+    ["Quantum computing seminar", "All are invited", "keep"],
+    ["Workshop on AI for biology", "Register now", "keep"],
+    ["Entrepreneurship meetup", "Register now", "keep"],
+    ["Computer science lecture", "Register now", "keep"],
+    ["Meeting on music", "Could we meet to review my draft?", "keep"],
+    ["Receipt for your order", "Exclusive offer", "keep"],
+    ["Friday colloquium", "Join us", "review"],
+  ];
+  for (const [subject, body, expected] of cases)
+    assert.equal(
+      classifySort(
+        { subject, body, verification: false, senderKind: "organization" },
+        true,
+      ),
+      expected,
+      subject,
+    );
+});
+
+test("sorter persists review decisions and targets a single Gmail message once", async (t) => {
+  const mail = await incoming(
+    "sort-message",
+    "sort-fixture",
+    "Join us for a seminar.",
+  );
+  db.prepare("INSERT OR REPLACE INTO accounts(email,tokens) VALUES(?,?)").run(
+    account,
+    seal({ access_token: "fixture", expiry_date: Date.now() + 3600000 }),
+  );
+  await sortIncoming({ ...mail, subject: "Friday seminar" }, false, false);
+  const decide = (decision: string) =>
+    original(url + "/api/mail-sorter/" + mail.id, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision }),
+    });
+  assert.equal((await decide("trash")).status, 200);
+  assert.equal((await decide("keep")).status, 409);
+  let writes = 0;
+  t.mock.method(globalThis, "fetch", async (input, options) => {
+    const path = new URL(String(input)).pathname;
+    if (options?.method === "POST") {
+      assert.equal(path, "/gmail/v1/users/me/messages/sort-message/trash");
+      writes++;
+      return Response.json({});
+    }
+    assert.equal(path, "/gmail/v1/users/me/messages/sort-message");
+    return Response.json({ labelIds: ["INBOX"] });
+  });
+  await trashSortedMessage(mail.id);
+  await trashSortedMessage(mail.id);
+  assert.equal(writes, 1);
+  assert.equal(
+    db.prepare("SELECT status FROM mail_sort WHERE message_id=?").get(mail.id)
+      ?.status,
+    "trashed",
+  );
+});
+
+test("bulk mail removal queues the displayed decisions once", async (t) => {
+  const fixtures = await Promise.all(
+    ["review", "needs_access", "kept", "new-review"].map((status) =>
+      incoming("bulk-" + status, "bulk-" + status, "Fixture"),
+    ),
+  );
+  const [review, needsAccess, kept, newReview] = fixtures.map(({ id }) => id);
+  const insert = db.prepare(
+    "INSERT INTO mail_sort(message_id,status) VALUES(?,?)",
+  );
+  insert.run(review, "review");
+  insert.run(needsAccess, "needs_access");
+  insert.run(kept, "kept");
+  insert.run(newReview, "review");
+  t.after(() => {
+    for (const { id } of fixtures) {
+      db.prepare("DELETE FROM jobs WHERE kind='sort-trash' AND email=?").run(
+        id,
+      );
+      db.prepare("DELETE FROM email_messages WHERE id=?").run(id);
+    }
+  });
+  const remove = () =>
+    original(url + "/api/mail-sorter", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids: [review, needsAccess, review, kept] }),
+    });
+  assert.deepEqual(await (await remove()).json(), { queued: 2 });
+  assert.deepEqual(await (await remove()).json(), { queued: 0 });
+  const job = db.prepare(
+    "SELECT requested FROM jobs WHERE kind='sort-trash' AND email=?",
+  );
+  assert.equal(job.get(review)?.requested, 0);
+  assert.equal(job.get(needsAccess)?.requested, 0);
+  assert.equal(job.get(kept), undefined);
+  assert.equal(job.get(newReview), undefined);
+});
+
+test("bulk Outlook promotion moves to Deleted Items and its new id is deduplicated", async (t) => {
+  const mail = await incoming(
+    "graph-promo",
+    "graph-sort",
+    "Flash sale",
+    "",
+    thirdParty,
+  );
+  db.prepare("INSERT OR REPLACE INTO accounts(email,tokens) VALUES(?,?)").run(
+    thirdParty,
+    seal({ access_token: "fixture", expiry_date: Date.now() + 3600000 }),
+  );
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    requests.push(path);
+    if (init?.method === "POST") {
+      assert.deepEqual(JSON.parse(String(init.body)), {
+        destinationId: "deleteditems",
+      });
+      return Response.json({ id: "moved-graph-promo" });
+    }
+    return Response.json({ id: mail.providerId });
+  });
+  assert.equal(
+    await sortIncoming({ ...mail, senderKind: "organization" }, true, false),
+    true,
+  );
+  await trashSortedMessage(mail.id);
+  await trashSortedMessage(mail.id);
+  assert.deepEqual(requests, [
+    "/v1.0/me/mailFolders/inbox/messages/graph-promo",
+    "/v1.0/me/mailFolders/inbox/messages/graph-promo/move",
+  ]);
+  assert.ok(
+    db
+      .prepare("SELECT 1 FROM messages WHERE account=? AND id=?")
+      .get(thirdParty, "moved-graph-promo"),
+  );
+});
+
+test("Gmail advances its cursor while model analysis waits in a durable job", async (t) => {
+  t.after(() => {
+    db.prepare(
+      "DELETE FROM jobs WHERE kind='agent-mail' AND email IN (SELECT id FROM email_messages WHERE provider_id=?)",
+    ).run("inference-fixture");
+    db.prepare(
+      "DELETE FROM email_messages WHERE account_email=? AND provider_id=?",
+    ).run(account, "inference-fixture");
+  });
+  const { syncGmail, work } = await import("../src/sync.js");
+  db.prepare(
+    "INSERT OR REPLACE INTO accounts(email,tokens,history) VALUES(?,?,?)",
+  ).run(
+    account,
+    seal({ access_token: "fixture", expiry_date: Date.now() + 3600000 }),
+    "900",
+  );
+  const mime =
+    "From: Alex <alex@example.com>\r\nSubject: Notes\r\n\r\nCould you review the notes?";
+  t.mock.method(globalThis, "fetch", async (input) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/history"))
+      return Response.json({
+        historyId: "901",
+        history: [
+          { messagesAdded: [{ message: { id: "inference-fixture" } }] },
+        ],
+      });
+    if (path.endsWith("/messages/inference-fixture"))
+      return Response.json({
+        raw: Buffer.from(mime).toString("base64url"),
+        labelIds: ["INBOX"],
+      });
+    if (path === "/agent") return new Response(null, { status: 503 });
+    throw new Error("Unexpected fixture request");
+  });
+  await syncGmail(account);
+  assert.equal(
+    db.prepare("SELECT history FROM accounts WHERE email=?").get(account)
+      ?.history,
+    "901",
+  );
+  assert.equal(
+    db.prepare("SELECT attempts FROM jobs WHERE kind='agent-mail'").get()
+      ?.attempts,
+    0,
+  );
+  await work("inference");
+  assert.equal(
+    db.prepare("SELECT attempts FROM jobs WHERE kind='agent-mail'").get()
+      ?.attempts,
+    1,
+  );
 });
 
 test("threading, lexical and vector retrieval isolate accounts and spotlight every prompt", async () => {
@@ -506,7 +706,7 @@ test("the Git executor commits the approved index to an agent branch without cha
   assert.equal(git("branch", "--show-current"), "main");
   assert.equal(git("show", "agent/fixture:fixture.txt"), "approved content");
 });
-test("organization mail flags are private, grouped and idempotent, and cannot enter reply review", async () => {
+test("organization mail flags are private, grouped and idempotent, and cannot enter reply review", async (t) => {
   const { storeAccountActions, organizationMailSummary } =
     await import("../src/organization-mail.js");
   const { replyEligible } = await import("../src/mail-triage.js");
@@ -515,6 +715,7 @@ test("organization mail flags are private, grouped and idempotent, and cannot en
     subject: string,
     body: string,
     html = false,
+    receivedAt = now,
   ) {
     return persistMail(
       account,
@@ -529,7 +730,7 @@ test("organization mail flags are private, grouped and idempotent, and cannot en
           body,
         ].join("\r\n"),
       ),
-      now,
+      receivedAt,
     );
   }
   const otp = await notice(
@@ -554,6 +755,64 @@ test("organization mail flags are private, grouped and idempotent, and cannot en
     "Verify your account at the link below:\nhttps://example.org/internal-secret",
   );
   assert.equal(organizationMailSummary().otp_count, 3);
+  const verifyResponse = await original(url + "/api/verification");
+  assert.equal(verifyResponse.headers.get("cache-control"), "no-store");
+  const notices = await verifyResponse.json();
+  assert.equal(notices.length, 3);
+  assert.equal(
+    notices.filter((notice: { code: string }) => notice.code === "402193")
+      .length,
+    1,
+  );
+  assert.equal(
+    notices.filter(
+      (notice: { link: string }) =>
+        notice.link === "https://example.org/internal-secret",
+    ).length,
+    2,
+  );
+  const stored = db
+    .prepare("SELECT payload FROM verification_details WHERE message_id=?")
+    .get(otp.id);
+  assert.doesNotMatch(String(stored?.payload), /402193/);
+  const expired = await notice(
+    "expired-code",
+    "Your login code",
+    "Your login code is 519874",
+    false,
+    new Date(now.getTime() - 86400000),
+  );
+  const { scheduleVerificationMail } =
+    await import("../src/verification-mail.js");
+  scheduleVerificationMail();
+  scheduleVerificationMail();
+  assert.equal(
+    db
+      .prepare("SELECT requested FROM jobs WHERE kind='sort-trash' AND email=?")
+      .get(expired.id)?.requested,
+    0,
+  );
+  assert.doesNotMatch(
+    await (await original(url + "/api/verification")).text(),
+    /519874/,
+  );
+  let trashed = false;
+  const fetchMock = t.mock.method(
+    globalThis,
+    "fetch",
+    async (input, options) => {
+      const path = new URL(String(input)).pathname;
+      if (options?.method === "POST") {
+        assert.equal(path, "/gmail/v1/users/me/messages/expired-code/trash");
+        trashed = true;
+        return Response.json({});
+      }
+      return Response.json({ labelIds: [] }); // Gmail archived the old OTP.
+    },
+  );
+  await trashSortedMessage(expired.id);
+  fetchMock.mock.restore();
+  assert.ok(trashed);
   assert.equal(otp.body, "");
   assert.doesNotMatch(
     JSON.stringify(organizationMailSummary()),

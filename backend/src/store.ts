@@ -32,6 +32,17 @@ if (
   )
 )
   db.exec("ALTER TABLE jobs ADD COLUMN requested INTEGER NOT NULL DEFAULT 0");
+if (
+  !db
+    .prepare("PRAGMA table_info(accounts)")
+    .all()
+    .some((column) => column.name === "reconnect_required")
+)
+  db.exec(`BEGIN;
+    ALTER TABLE accounts ADD COLUMN reconnect_required INTEGER NOT NULL DEFAULT 0;
+    UPDATE jobs SET available=0
+    WHERE kind IN ('gmail','calendar','publish') AND last_error='invalid_grant';
+    COMMIT;`);
 initializeAgentStorage(db);
 seedEntities(db);
 export function setting(key: string) {
@@ -67,6 +78,7 @@ export interface Account {
   sync_token: string | null;
   gmail_expires: number;
   calendar_expires: number;
+  reconnect_required: number;
 }
 export function account(email: string) {
   return db

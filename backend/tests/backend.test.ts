@@ -6,11 +6,15 @@ import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { request } from "node:http";
+import { OAuth2Client } from "google-auth-library";
 const dir = mkdtempSync(join(tmpdir(), "assistant-test-"));
 process.env.DOTENV_CONFIG_PATH = join(dir, ".env");
 process.env.PERSONAL_CONTEXT_PATH = join(dir, "personal-context.json");
 writeFileSync(process.env.PERSONAL_CONTEXT_PATH, "{}");
 process.env.GOOGLE_ACCOUNTS = "calendar@example.com";
+process.env.GOOGLE_CLIENT_ID = "";
+process.env.GOOGLE_CLIENT_SECRET = "";
+process.env.GMAIL_ALLOW_PERMANENT_DELETE = "0";
 process.env.MICROSOFT_ACCOUNTS = "outlook@example.org";
 process.env.GOOGLE_TARGET_ACCOUNT = "calendar@example.com";
 process.env.DATABASE_PATH = join(dir, "test.sqlite");
@@ -74,8 +78,20 @@ test("loopback API opens without credentials and rejects invalid dates", async (
   assert.equal(accounts.status, 200);
   assert.equal(accounts.headers.get("cache-control"), "no-store");
   assert.deepEqual(await accounts.json(), [
-    { email: "calendar@example.com", provider: "google", connected: false },
-    { email: "outlook@example.org", provider: "microsoft", connected: false },
+    {
+      email: "calendar@example.com",
+      provider: "google",
+      connected: false,
+      reconnectRequired: false,
+      gmailPermissionsUpdateRequired: false,
+    },
+    {
+      email: "outlook@example.org",
+      provider: "microsoft",
+      connected: false,
+      reconnectRequired: false,
+      gmailPermissionsUpdateRequired: false,
+    },
   ]);
   for (const from of ["bad", "ISO"]) {
     const invalid = await fetch(
@@ -292,6 +308,8 @@ test("Outlook sync follows nested folders and paginated delta, ingests MIME and 
         value: [],
         "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta/inbox",
       });
+    if (url.includes("/mailFolders/inbox/messages/mail-"))
+      return new Response(null, { status: 404 }); // These fixtures belong to the nested folder.
     if (url.endsWith("/delta/inbox"))
       return json({ value: [], "@odata.deltaLink": url });
     if (url.includes("/mailFolders/nested/messages/delta"))
@@ -501,6 +519,70 @@ test("calendar sync proceeds while a text rescan waits for Ollama", async () => 
   }
 });
 
+test("Ollama selects the strongest local chat model and saves an installed override", async (t) => {
+  const { generationModels, selectGenerationModel } =
+    await import("../src/ollama-models.js");
+  const realFetch = globalThis.fetch;
+  let models = [
+    {
+      name: "small:latest",
+      details: { parameter_size: "4B" },
+      capabilities: ["completion"],
+    },
+    {
+      name: "embeddings:latest",
+      details: { parameter_size: "100B" },
+      capabilities: ["embedding"],
+    },
+    { name: "remote:cloud", capabilities: ["completion"] },
+    { name: "large:latest", details: { parameter_size: "14B" } },
+  ];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const target = new URL(String(input));
+    if (target.pathname === "/api/tags") return Response.json({ models });
+    if (target.pathname === "/api/show") {
+      assert.deepEqual(JSON.parse(String(init?.body)), {
+        model: "large:latest",
+      });
+      return Response.json({ capabilities: ["completion"] });
+    }
+    if (target.pathname !== "/ready") return realFetch(input, init);
+    const available = await generationModels(target);
+    return Response.json({
+      status: available.length ? "ready" : "model-missing",
+      models: available,
+      model: selectGenerationModel(
+        available,
+        new Headers(init?.headers).get("X-Ollama-Model") ?? undefined,
+      ),
+    });
+  });
+  const getStatus = async () =>
+    (await (await fetch(base + "/api/status")).json()).extractor;
+  const choose = (model: string | null) =>
+    fetch(base + "/api/ollama/model", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model }),
+    });
+  assert.deepEqual(await getStatus(), {
+    status: "ready",
+    model: "large:latest",
+    models: ["large:latest", "small:latest"],
+    preferredModel: null,
+  });
+  assert.equal((await choose("embeddings:latest")).status, 400);
+  assert.equal((await choose("small:latest")).status, 200);
+  assert.equal((await getStatus()).model, "small:latest");
+  models = models.filter(({ name }) => name !== "small:latest");
+  assert.equal((await getStatus()).model, "large:latest");
+  assert.equal((await getStatus()).preferredModel, "small:latest");
+  assert.equal((await choose(null)).status, 200);
+  assert.equal((await getStatus()).preferredModel, null);
+  models = [];
+  assert.equal((await getStatus()).status, "model-missing");
+});
+
 test("backend exposes the API, health and OAuth callbacks", async () => {
   for (const path of ["/", "/dashboard/"]) {
     assert.equal(
@@ -511,4 +593,170 @@ test("backend exposes the API, health and OAuth callbacks", async () => {
   assert.equal((await fetch(base + "/health")).status, 200);
   assert.equal((await fetch(base + "/api/accounts")).status, 200);
   assert.equal((await fetch(base + "/oauth/google/callback")).status, 400);
+});
+
+test("rejected Google refresh pauses pending work until fresh Gmail consent", async (t) => {
+  const { config } = await import("../src/config.js");
+  const { schedule, work } = await import("../src/sync.js");
+  config.GOOGLE_CLIENT_ID = "test-client";
+  config.GOOGLE_CLIENT_SECRET = "test-secret";
+  t.after(() => {
+    config.GOOGLE_CLIENT_ID = "";
+    config.GOOGLE_CLIENT_SECRET = "";
+  });
+  const email = "calendar@example.com";
+  const gmailRead = "https://www.googleapis.com/auth/gmail.readonly";
+  const gmailWrite = "https://www.googleapis.com/auth/gmail.modify";
+  const originalTokens = seal({
+    refresh_token: "original-refresh-token",
+    scope: gmailRead,
+  });
+  db.prepare("DELETE FROM jobs").run();
+  db.prepare("DELETE FROM accounts WHERE email<>?").run(email);
+  db.prepare("UPDATE accounts SET tokens=?,history=? WHERE email=?").run(
+    originalTokens,
+    "saved-cursor",
+    email,
+  );
+  let oauthError = "temporarily_unavailable";
+  const refresh = t.mock.method(
+    OAuth2Client.prototype,
+    "getAccessToken",
+    async () => {
+      throw Object.assign(new Error(oauthError), {
+        response: { data: { error: oauthError } },
+      });
+    },
+  );
+  const readAccounts = async () =>
+    (await (await fetch(base + "/api/accounts")).json()).find(
+      (item: { email: string }) => item.email === email,
+    );
+  const readJobs = async () => (await fetch(base + "/api/jobs")).json();
+  const authorize = async () => {
+    const response = await fetch(
+      base + "/api/accounts/" + encodeURIComponent(email) + "/connect",
+      { method: "POST" },
+    );
+    assert.equal(response.status, 200);
+    const url = new URL((await response.json()).url);
+    assert.equal(url.searchParams.get("prompt"), "consent");
+    assert.equal(url.searchParams.get("access_type"), "offline");
+    const scopes = url.searchParams.get("scope")?.split(" ");
+    assert.ok(scopes?.includes(gmailWrite));
+    assert.ok(!scopes.includes(gmailRead));
+    return fetch(
+      base +
+        "/oauth/google/callback?" +
+        new URLSearchParams({
+          state: url.searchParams.get("state")!,
+          code: "test-code",
+        }),
+    );
+  };
+
+  schedule();
+  await work("mail");
+  const gmailJob = (await readJobs()).find(
+    (job: { kind: string }) => job.kind === "gmail",
+  );
+  assert.equal(gmailJob.attempts, 1);
+  assert.equal(gmailJob.reconnectRequired, false);
+  assert.equal((await readAccounts()).gmailPermissionsUpdateRequired, true);
+
+  oauthError = "invalid_grant";
+  schedule({ immediately: true });
+  await work("mail");
+  assert.deepEqual(await readAccounts(), {
+    email,
+    provider: "google",
+    connected: false,
+    reconnectRequired: true,
+    gmailPermissionsUpdateRequired: false,
+  });
+  const paused = await readJobs();
+  assert.deepEqual(paused.map((job: { kind: string }) => job.kind).sort(), [
+    "calendar",
+    "gmail",
+    "publish",
+  ]);
+  assert.ok(
+    paused.every(
+      (job: { reconnectRequired: boolean }) => job.reconnectRequired,
+    ),
+  );
+  schedule({ immediately: true });
+  await work("mail");
+  await work("calendar");
+  assert.equal(refresh.mock.callCount(), 2);
+
+  let accessScope = gmailRead;
+  let refreshToken: string | undefined = "new-refresh-token";
+  t.mock.method(OAuth2Client.prototype, "verifyIdToken", async () => ({
+    getPayload: () => ({ email, email_verified: true }),
+  }));
+  t.mock.method(OAuth2Client.prototype, "getToken", async () => ({
+    tokens: {
+      access_token: "new-access-token",
+      expires_in: 3600,
+      expiry_date: Date.now() + 3600000,
+      id_token: "verified-in-test",
+      refresh_token: refreshToken,
+    },
+  }));
+  t.mock.method(OAuth2Client.prototype, "getTokenInfo", async () => ({
+    scopes: [accessScope],
+  }));
+  const missingScope = await authorize();
+  assert.equal(missingScope.status, 400);
+  assert.match(
+    await missingScope.text(),
+    /grant the requested Gmail permissions/,
+  );
+  accessScope = gmailWrite;
+  refreshToken = undefined;
+  const missingRefresh = await authorize();
+  assert.equal(missingRefresh.status, 400);
+  assert.match(await missingRefresh.text(), /Offline access was not granted/);
+  assert.equal(
+    db.prepare("SELECT tokens FROM accounts WHERE email=?").get(email)?.tokens,
+    originalTokens,
+  );
+  assert.equal((await readAccounts()).reconnectRequired, true);
+
+  refreshToken = "new-refresh-token";
+  assert.equal((await authorize()).status, 200);
+  assert.deepEqual(await readAccounts(), {
+    email,
+    provider: "google",
+    connected: true,
+    reconnectRequired: false,
+    gmailPermissionsUpdateRequired: false,
+  });
+  const resumed = await readJobs();
+  assert.equal(resumed.length, 3);
+  for (const job of resumed) {
+    assert.equal(job.reconnectRequired, false);
+    assert.equal(job.attempts, 0);
+    assert.equal(job.last_error, null);
+    assert.ok(job.available <= Date.now());
+  }
+  assert.equal(
+    db.prepare("SELECT history FROM accounts WHERE email=?").get(email)
+      ?.history,
+    "saved-cursor",
+  );
+  refresh.mock.restore();
+  t.mock.method(globalThis, "fetch", async (input) => {
+    const url = new URL(String(input));
+    assert.equal(url.pathname, "/gmail/v1/users/me/history");
+    assert.equal(url.searchParams.get("startHistoryId"), "saved-cursor");
+    return Response.json({ historyId: "next-cursor" });
+  });
+  await work("mail");
+  assert.equal(
+    db.prepare("SELECT history FROM accounts WHERE email=?").get(email)
+      ?.history,
+    "next-cursor",
+  );
 });

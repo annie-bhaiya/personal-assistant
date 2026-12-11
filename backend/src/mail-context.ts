@@ -2,6 +2,7 @@ import type { ParsedMail } from "mailparser";
 import { db, seal } from "./store.js";
 import { hash } from "./extract.js";
 import { config } from "./config.js";
+import { saveVerification } from "./verification-mail.js";
 import {
   classifySender,
   hasVerificationSecret,
@@ -161,6 +162,14 @@ export function persistMail(
      sender_name=excluded.sender_name,sender_kind=excluded.sender_kind,organization=excluded.organization`,
   ).run(id, identity.senderName, identity.senderKind, identity.organization);
   if (verification) {
+    if (sender !== account)
+      saveVerification(
+        id,
+        receivedAt,
+        originalSubject,
+        current,
+        mail.html || "",
+      );
     db.prepare("DELETE FROM email_chunks WHERE message_id=?").run(id);
     if (identity.senderKind === "organization" && identity.organization) {
       db.prepare(

@@ -4,8 +4,26 @@ import rateLimit from "express-rate-limit";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { accountProviders, config, extractorOrigin } from "./config.js";
-import { account, db, enqueue, enqueueCalendarPublish } from "./store.js";
-import { authUrl, connect, provider } from "./providers.js";
+import {
+  extractorModelHeaders,
+  generationModelSetting,
+} from "./agent-client.js";
+import {
+  account,
+  db,
+  enqueue,
+  enqueueCalendarPublish,
+  setting,
+  setSetting,
+} from "./store.js";
+import {
+  authUrl,
+  connect,
+  googleGmailPermissionsGranted,
+  microsoftMailWriteGranted,
+  OAuthConsentError,
+  provider,
+} from "./providers.js";
 import { meals, menu, common, zone } from "./meals.js";
 import { schedule, work } from "./sync.js";
 import {
@@ -20,6 +38,7 @@ import { ProposalError } from "./policy.js";
 import { domainSchema } from "./agent-types.js";
 import { recoverExecutions } from "./executors.js";
 import { organizationMailSummary } from "./organization-mail.js";
+import { verificationInbox } from "./verification-mail.js";
 export const app = express();
 app.disable("x-powered-by");
 app.use(
@@ -57,6 +76,21 @@ app.use(
   rateLimit({ windowMs: 60000, limit: 120 }),
 );
 app.use(express.json({ limit: "256kb" }));
+async function extractorStatus() {
+  const upstream = await fetch(new URL("/ready", extractorOrigin), {
+    redirect: "error",
+    headers: extractorModelHeaders(),
+    signal: AbortSignal.timeout(6000),
+  });
+  return z
+    .object({
+      status: z.enum(["ready", "model-missing", "ollama-unavailable"]),
+      model: z.string().max(200).optional(),
+      models: z.array(z.string().max(200)).default([]),
+    })
+    .parse(await upstream.json());
+}
+
 app.get("/api/status", async (_req, res) => {
   const local = { pollIntervalSeconds: config.POLL_INTERVAL_SECONDS };
   if (!config.OLLAMA_SERVICE_KEY) {
@@ -64,28 +98,58 @@ app.get("/api/status", async (_req, res) => {
     return;
   }
   try {
-    const upstream = await fetch(new URL("/ready", extractorOrigin), {
-      redirect: "error",
-      signal: AbortSignal.timeout(4000),
-    });
-    const extractor = z
-      .object({
-        status: z.enum(["ready", "model-missing", "ollama-unavailable"]),
-        model: z.string().max(200),
-      })
-      .parse(await upstream.json());
-    res.json({ ...local, extractor });
+    const preferredModel = setting(generationModelSetting) || null;
+    const extractor = await extractorStatus();
+    res.json({ ...local, extractor: { ...extractor, preferredModel } });
   } catch {
     res.json({ ...local, extractor: { status: "unavailable" } });
   }
 });
+app.put("/api/ollama/model", async (req, res) => {
+  const { model } = z
+    .object({ model: z.string().min(1).max(200).nullable() })
+    .strict()
+    .parse(req.body);
+  if (model) {
+    const current = config.OLLAMA_SERVICE_KEY
+      ? await extractorStatus().catch(() => null)
+      : null;
+    if (!current || current.status === "ollama-unavailable") {
+      res.status(503).json({ error: "Could not load local Ollama models." });
+      return;
+    }
+    if (!current.models.includes(model)) {
+      res.status(400).json({ error: "Choose an installed Ollama chat model." });
+      return;
+    }
+  }
+  setSetting(generationModelSetting, model ?? "");
+  res.json({ model });
+});
 app.get("/api/accounts", (_req, res) =>
   res.json(
-    Array.from(accountProviders, ([email, service]) => ({
-      email,
-      provider: service,
-      connected: !!account(email),
-    })),
+    Array.from(accountProviders, ([email, service]) => {
+      const stored = account(email);
+      const reconnectRequired = Boolean(stored?.reconnect_required);
+      return {
+        email,
+        provider: service,
+        connected: Boolean(stored) && !reconnectRequired,
+        reconnectRequired,
+        ...(service === "microsoft" && stored
+          ? {
+              mailPermissionsUpdateRequired: !microsoftMailWriteGranted(stored),
+            }
+          : {}),
+        gmailPermissionsUpdateRequired:
+          service === "google" &&
+          Boolean(
+            stored &&
+            !reconnectRequired &&
+            !googleGmailPermissionsGranted(stored),
+          ),
+      };
+    }),
   ),
 );
 app.post("/api/accounts/:email/connect", (req, res) => {
@@ -120,9 +184,18 @@ app.get("/oauth/:provider/callback", async (req, res) => {
       .send("Invalid or expired OAuth callback. Restart connection.");
     return;
   }
-  await connect(row.email, req.query.code);
-  enqueue(provider(row.email) === "google" ? "gmail" : "microsoft", row.email);
-  if (provider(row.email) === "google") enqueue("calendar", row.email);
+  try {
+    await connect(row.email, req.query.code);
+  } catch (error) {
+    if (!(error instanceof OAuthConsentError)) throw error;
+    res.status(400).type("text").send(error.message);
+    return;
+  }
+  if (provider(row.email) === "google") {
+    enqueue("gmail", row.email);
+    enqueue("calendar", row.email);
+    if (row.email === config.GOOGLE_TARGET_ACCOUNT) enqueueCalendarPublish();
+  } else enqueue("microsoft", row.email);
   res.type("text").send("Account connected. You can close this window.");
 });
 app.get("/api/menu", (_req, res) =>
@@ -180,6 +253,65 @@ app.get("/api/review", (_req, res) =>
       .all(),
   ),
 );
+app.get("/api/mail-sorter", (_req, res) =>
+  res.json(
+    db
+      .prepare(
+        `SELECT id,subject,sender,account_email,status,substr(current_turn_text,1,450) AS excerpt FROM mail_sort
+    JOIN email_messages ON id=message_id WHERE status IN ('review','needs_access')
+    ORDER BY received_at DESC`,
+      )
+      .all(),
+  ),
+);
+app.post("/api/mail-sorter", (req, res) => {
+  const { ids } = z
+    .object({ ids: z.array(z.string().min(1)).min(1) })
+    .strict()
+    .parse(req.body);
+  db.exec("BEGIN");
+  let queued: number;
+  try {
+    const messages = db
+      .prepare(
+        `UPDATE mail_sort SET status='pending'
+      WHERE status IN ('review','needs_access')
+        AND message_id IN (SELECT value FROM json_each(?))
+      RETURNING message_id`,
+      )
+      .all(JSON.stringify(ids));
+    for (const { message_id } of messages)
+      enqueue("sort-trash", String(message_id));
+    queued = messages.length;
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+  res.json({ queued });
+});
+app.post("/api/mail-sorter/:id", (req, res) => {
+  const { decision } = z
+    .object({ decision: z.enum(["keep", "trash"]) })
+    .parse(req.body);
+  db.exec("BEGIN");
+  try {
+    const changed = db
+      .prepare(
+        "UPDATE mail_sort SET status=? WHERE message_id=? AND status IN ('review','needs_access')",
+      )
+      .run(decision === "trash" ? "pending" : "kept", req.params.id);
+    if (changed.changes && decision === "trash")
+      enqueue("sort-trash", req.params.id);
+    db.exec("COMMIT");
+    res
+      .status(changed.changes ? 200 : 409)
+      .json({ applied: Boolean(changed.changes) });
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+});
 app.get("/api/proposals", (req, res) => {
   const filters = proposalFilters.parse(req.query);
   res.json(listProposals(filters.domain, filters.status));
@@ -203,6 +335,7 @@ app.post("/api/proposals/:id/execute", (req, res) => {
 app.get("/api/organization-mail", (_req, res) => {
   res.json(organizationMailSummary());
 });
+app.get("/api/verification", (_req, res) => res.json(verificationInbox()));
 app.get("/api/todos", (_req, res) => {
   res.json(
     db
@@ -256,9 +389,17 @@ app.get("/api/jobs", (_req, res) =>
   res.json(
     db
       .prepare(
-        "SELECT kind,email,attempts,available,last_error FROM jobs ORDER BY available",
+        `SELECT jobs.kind,jobs.email,attempts,available,last_error,
+          COALESCE(accounts.reconnect_required,0) AS reconnect_required
+        FROM jobs LEFT JOIN accounts ON accounts.email=jobs.email
+          AND jobs.kind IN ('gmail','microsoft','calendar','publish')
+        ORDER BY available`,
       )
-      .all(),
+      .all()
+      .map(({ reconnect_required, ...job }) => ({
+        ...job,
+        reconnectRequired: Boolean(reconnect_required),
+      })),
   ),
 );
 app.post("/api/sync", (_req, res) => {
@@ -330,6 +471,7 @@ export function start() {
       void work("mail").catch(reportWorkerError);
       void work("calendar").catch(reportWorkerError);
       void work("action").catch(reportWorkerError);
+      void work("inference").catch(reportWorkerError);
     }, 1000);
     scheduler = setInterval(() => {
       try {

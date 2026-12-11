@@ -35,8 +35,8 @@ function fail(message) {
   process.exitCode = 1;
 }
 
-if (!["start", "dev", "assistant"].includes(mode)) {
-  fail("Use npm start, npm run dev, or npm run assistant.");
+if (!["start", "dev", "assistant", "assistant:dev"].includes(mode)) {
+  fail("Use npm start, npm run dev, npm run assistant, or npm run assistant:dev.");
 } else if (Number(process.versions.node.split(".")[0]) < 24) {
   fail(
     "Personal Assistant requires Node.js 24 or newer. Current version: " +
@@ -71,9 +71,9 @@ if (!["start", "dev", "assistant"].includes(mode)) {
   }
   if (cli) {
     launch(
-      mode === "dev"
-        ? [cli, "watch", "src/index.ts"]
-        : [cli, "src/ollama-service.ts"],
+      mode === "assistant"
+        ? [cli, "src/ollama-service.ts"]
+        : [cli, "watch", mode === "dev" ? "src/index.ts" : "src/ollama-service.ts"],
     );
   }
 }

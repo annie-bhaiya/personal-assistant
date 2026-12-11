@@ -752,6 +752,22 @@ h3 {
   justify-content: space-between;
   gap: 10px;
 }
+.mail-sort-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.verification-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+  margin-block: 0.45rem;
+}
+.verification-code {
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
 .review-row,
 .connection-row {
   padding: 18px 21px;
@@ -859,6 +875,24 @@ h3 {
 .connection-stack {
   display: grid;
   gap: 18px;
+}
+.ollama-model-field {
+  display: grid;
+  gap: 0.35rem;
+  margin-top: 0.5rem;
+  min-width: 0;
+}
+.ollama-model-field select {
+  width: 100%;
+  min-width: 0;
+  max-width: 19rem;
+  min-height: 2.25rem;
+  padding-inline: 0.5rem;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  background: white;
+  color: inherit;
+  font: inherit;
 }
 .empty {
   padding: 26px 20px;

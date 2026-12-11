@@ -10,47 +10,81 @@ import {
   setSetting,
   type Event,
 } from "./store.js";
-import { api, ApiError } from "./providers.js";
+import { api, ApiError, ReconnectRequiredError } from "./providers.js";
 import { hash, invitations } from "./extract.js";
 import { meals } from "./meals.js";
 import { DateTime } from "luxon";
-import { persistMail } from "./mail-context.js";
+import { persistMail, splitQuotes } from "./mail-context.js";
+import {
+  needsVerificationDetails,
+  saveVerification,
+  scheduleVerificationMail,
+} from "./verification-mail.js";
 import { indexEmbeddings, indexLexical } from "./rag.js";
 import { processAgentMail } from "./pipeline.js";
 import { runProposal } from "./executors.js";
+import { sourceMail } from "./proposals.js";
+import { sortIncoming, trashSortedMessage } from "./mail-sorter.js";
 const gmail = "/gmail/v1/users/me";
 async function ingest(
   email: string,
   id: string,
   raw: string,
   receivedDate?: Date,
+  sortEligible = true,
+  promotionsTab = false,
 ) {
   const mail = await simpleParser(Buffer.from(raw, "utf8"), {
     maxHtmlLengthToParse: 0,
     skipHtmlToText: true,
     skipTextToHtml: true,
   });
-  let foundInvite = false;
-  for (const a of mail.attachments) {
-    if (
-      a.contentType === "text/calendar" ||
-      a.filename?.toLowerCase().endsWith(".ics")
-    ) {
-      foundInvite = true;
-      for (const event of invitations(a.content.toString(), email, id))
-        saveEvent(event);
-    }
-  }
   const context = persistMail(email, id, mail, receivedDate);
+  if (context.verification) {
+    db.prepare("INSERT OR IGNORE INTO messages VALUES(?,?)").run(email, id);
+    return;
+  }
+  const calendars = mail.attachments.filter(
+    (a) =>
+      a.contentType === "text/calendar" ||
+      a.filename?.toLowerCase().endsWith(".ics"),
+  );
+  const events = calendars.flatMap((a) =>
+    invitations(a.content.toString(), email, id),
+  );
+  const calendarUpdate = events.some(
+    (event) =>
+      event.status === "cancelled" ||
+      db.prepare("SELECT 1 FROM events WHERE id=?").get(event.id),
+  );
+  const broadcast =
+    mail.headers.has("list-id") ||
+    mail.headers.has("list-unsubscribe") ||
+    /^(bulk|list)$/i.test(String(mail.headers.get("precedence") || "")) ||
+    /\b(?:dear all|all are invited|register now|unsubscribe)\b/i.test(
+      context.body,
+    );
+  if (
+    sortEligible &&
+    !calendarUpdate &&
+    !mail.inReplyTo &&
+    !mail.references &&
+    context.sender !== email &&
+    (await sortIncoming(context, broadcast, promotionsTab))
+  ) {
+    db.prepare("INSERT OR IGNORE INTO messages VALUES(?,?)").run(email, id);
+    return;
+  }
+  for (const event of events) saveEvent(event);
   indexLexical(context);
   if (
-    !foundInvite &&
+    !calendars.length &&
     !context.verification &&
     context.sender !== email &&
     config.OLLAMA_SERVICE_KEY &&
     (context.body || context.subject || context.attachments.length)
   )
-    await processAgentMail(context);
+    enqueue("agent-mail", context.id);
   // Some senders use text/calendar as the whole MIME body (mailparser exposes it as an attachment).
   db.prepare("INSERT OR IGNORE INTO messages VALUES(?,?)").run(email, id);
 }
@@ -70,6 +104,12 @@ async function gmailMessage(email: string, id: string) {
       id,
       Buffer.from(m.raw, "base64url").toString(),
       m.internalDate ? new Date(Number(m.internalDate)) : undefined,
+      (m.labelIds?.includes("INBOX") &&
+        !m.labelIds.some((label: string) =>
+          ["STARRED", "SENT", "TRASH", "SPAM"].includes(label),
+        )) ||
+        false,
+      m.labelIds?.includes("CATEGORY_PROMOTIONS"),
     );
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) return;
@@ -412,7 +452,43 @@ async function rescanText() {
   }
 }
 
-const busy = { mail: false, calendar: false, action: false };
+const busy = { mail: false, calendar: false, action: false, inference: false };
+
+async function readVerification(id: string) {
+  if (!needsVerificationDetails(id)) return;
+  const mail = sourceMail(id);
+  if (!accountProviders.has(mail.account) || !account(mail.account)) return;
+  const message = encodeURIComponent(mail.providerId);
+  try {
+    const raw =
+      accountProviders.get(mail.account) === "google"
+        ? Buffer.from(
+            (await api(mail.account, `${gmail}/messages/${message}?format=raw`))
+              .raw,
+            "base64url",
+          )
+        : await api(
+            mail.account,
+            `/v1.0/me/messages/${message}/$value`,
+            {},
+            true,
+          );
+    const parsed = await simpleParser(raw, {
+      skipHtmlToText: true,
+      skipTextToHtml: true,
+    });
+    saveVerification(
+      id,
+      mail.receivedAt,
+      parsed.subject || "",
+      splitQuotes(parsed.text || "").current,
+      parsed.html || "",
+    );
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 404) throw error;
+    saveVerification(id, mail.receivedAt, "", "", "");
+  }
+}
 export async function work(lane: keyof typeof busy = "mail") {
   if (busy[lane]) return;
   busy[lane] = true;
@@ -420,8 +496,18 @@ export async function work(lane: keyof typeof busy = "mail") {
     const job = db
       .prepare(
         `SELECT * FROM jobs WHERE available<=? AND locked=0
+          AND NOT EXISTS (
+            SELECT 1 FROM accounts
+            WHERE accounts.email=jobs.email AND reconnect_required=1
+              AND jobs.kind IN ('gmail','microsoft','calendar','publish')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM email_messages e JOIN accounts a ON a.email=e.account_email
+            WHERE jobs.kind='verification-read' AND e.id=jobs.email AND a.reconnect_required=1
+          )
           AND (CASE WHEN kind IN ('calendar','publish') THEN 'calendar'
-                    WHEN kind IN ('proposal','rag-feedback') THEN 'action' ELSE 'mail' END)=?
+                    WHEN kind='agent-mail' THEN 'inference'
+                    WHEN kind IN ('proposal','rag-feedback','sort-trash') THEN 'action' ELSE 'mail' END)=?
           ORDER BY kind='rescan-text' DESC, available, id LIMIT 1`,
       )
       .get(Date.now(), lane) as any;
@@ -429,6 +515,23 @@ export async function work(lane: keyof typeof busy = "mail") {
     db.prepare("UPDATE jobs SET locked=1 WHERE id=?").run(job.id);
     try {
       switch (job.kind) {
+        case "verification-read":
+          await readVerification(job.email);
+          break;
+        case "agent-mail": {
+          const mail = sourceMail(job.email);
+          const discarded = db
+            .prepare(
+              "SELECT 1 FROM mail_sort WHERE message_id=? AND status IN ('trashed','pending','gone')",
+            )
+            .get(mail.id);
+          if (!discarded && accountProviders.has(mail.account))
+            await processAgentMail(mail);
+          break;
+        }
+        case "sort-trash":
+          await trashSortedMessage(job.email);
+          break;
         case "gmail":
           if (accountProviders.get(job.email) === "google")
             await syncGmail(job.email);
@@ -467,6 +570,10 @@ export async function work(lane: keyof typeof busy = "mail") {
           "UPDATE jobs SET locked=0,available=?,attempts=0,last_error=NULL WHERE id=?",
         ).run(Date.now(), job.id);
     } catch (e) {
+      if (e instanceof ReconnectRequiredError) {
+        db.prepare("UPDATE jobs SET locked=0 WHERE id=?").run(job.id);
+        return;
+      }
       const message = e instanceof Error ? e.message : "Job failed";
       const cause =
         e instanceof Error
@@ -496,13 +603,15 @@ export async function work(lane: keyof typeof busy = "mail") {
   }
 }
 export function schedule({ immediately = false } = {}) {
+  scheduleVerificationMail();
   for (const [email, service] of accountProviders) {
-    if (!account(email)) continue;
+    const stored = account(email);
+    if (!stored || stored.reconnect_required) continue;
     enqueue(service === "google" ? "gmail" : "microsoft", email);
     if (service === "google") enqueue("calendar", email);
   }
-  if (config.GOOGLE_TARGET_ACCOUNT && account(config.GOOGLE_TARGET_ACCOUNT))
-    enqueueCalendarPublish();
+  const target = account(config.GOOGLE_TARGET_ACCOUNT);
+  if (target && !target.reconnect_required) enqueueCalendarPublish();
   if (immediately) {
     db.prepare(
       `UPDATE jobs SET available=MIN(available, ?)

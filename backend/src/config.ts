@@ -54,6 +54,7 @@ const settings = z
     GOOGLE_ACCOUNTS: accountList.prefault(""),
     MICROSOFT_ACCOUNTS: accountList.prefault(""),
     GOOGLE_TARGET_ACCOUNT: z.union([email, z.literal("")]).default(""),
+    GMAIL_ALLOW_PERMANENT_DELETE: z.enum(["0", "1"]).default("0"),
     OLLAMA_SERVICE_PORT: z.coerce
       .number()
       .int()
