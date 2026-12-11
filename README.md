@@ -7,45 +7,49 @@ Personal Assistant is a local calendar and email review dashboard. It brings tog
 | [frontend](frontend/README.md) | Vite dashboard and frontend container |
 | [backend](backend/README.md) | Node.js API, OAuth, SQLite, polling, and extraction service |
 | [docs](docs/architecture.md) | Project architecture and container operations |
+| [scripts](scripts) | Shell commands for development, testing, and production |
 | [specs](specs/product.md) | Product behavior and links to service specifications |
 
 ## Run with Docker Compose
 
-Install Node.js 24 or later and Docker Compose, then run these commands from the repository root.
+Run these commands from the repository root in Bash on Linux or WSL with Node.js 24 or later and Docker Compose.
 
 ```sh
-npm --prefix backend ci
-npm --prefix backend run setup
-docker compose --env-file backend/.env up --build -d
+scripts/development/setup.sh
+scripts/production/compose.sh start
 ```
 
 Open [the dashboard](http://localhost:3000/dashboard/). The dashboard and meal schedule are available before connecting accounts. Fill in `backend/.env` using the [OAuth setup guide](backend/docs/oauth.md) to enable mailbox and calendar sync. Recreate the containers after editing configuration.
 
-See [container operations](docs/containers.md) for model setup, logs, and persisted data.
+`compose.sh start` builds the images and waits for the stack to become healthy. Use `compose.sh build` to package the production images. The `status`, `logs`, `stop`, and `config` commands show service state, follow output, stop the stack, and validate its configuration. See [container operations](docs/containers.md) for model setup and persisted data.
 
 ## Develop without containers
 
-Use two terminals, from the repository root in each. Stop the Compose stack first if it is using the same port or database.
+Stop the Compose stack before starting native development against the same port or database. Run setup on the first checkout or when dependencies change.
 
 ```sh
-npm --prefix backend ci
-npm --prefix backend run setup
-npm --prefix backend run dev
+scripts/development/setup.sh
+scripts/development/start.sh
 ```
 
-```sh
-npm --prefix frontend ci
-npm --prefix frontend run dev
-```
-
-Open [the development dashboard](http://127.0.0.1:5173/). The backend listens on `127.0.0.1:3000` by default. See [backend setup](backend/README.md) for native Ollama.
+Open [the development dashboard](http://127.0.0.1:5173/). The script starts both servers in watch mode and stops them together when you press Ctrl+C or either watch command exits. Vite proxies to the native backend port configured by `PORT`, which defaults to 3000. See [backend setup](backend/README.md) for native Ollama.
 
 ## Run checks
 
 ```sh
-npm --prefix frontend test
-npm --prefix frontend run build
-npm --prefix backend test
-npm --prefix backend run build
-docker compose --env-file backend/.env config --quiet
+scripts/testing/check.sh
+scripts/production/compose.sh config
 ```
+
+`check.sh` runs the test suites and builds both packages. Run `scripts/testing/test.sh` for package tests or `scripts/development/build.sh` to generate both local builds.
+
+With a stack running, the smoke script uses `curl` to check the dashboard, health endpoint, menu API, and OAuth callback routing through the frontend origin.
+
+```sh
+scripts/testing/smoke.sh                          # Compose at the default port
+scripts/testing/smoke.sh http://127.0.0.1:5173/   # Native development
+```
+
+## Push changes to Git
+
+Stage and commit the changes you want to publish, then run `scripts/production/push.sh`. It requires a clean worktree, runs the tests and builds, and pushes the current branch to its configured upstream. For a new branch, it sets up the matching branch on `origin`. Git rejects non-fast-forward updates, so integrate any remote changes before retrying.

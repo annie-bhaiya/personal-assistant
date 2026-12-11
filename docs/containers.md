@@ -20,7 +20,7 @@ If you override model settings, pull the configured models instead. See [email a
 ## State and local configuration
 
 - `backend/.env` holds OAuth registration values, token encryption configuration, and mailbox settings. Preserve it together with the database so stored tokens can still be decrypted.
-- To use a different application environment file, set `PA_ENV_FILE` to that path and pass the same path to Compose with `--env-file`.
+- To use a different application environment file, set `PA_ENV_FILE` when running `scripts/production/compose.sh`. If invoking Docker Compose directly, pass the same path with `--env-file`.
 - Compose mounts `backend/data/` at `/data` and uses `/data/assistant.sqlite`. Set `PA_DATA_DIR` to use a different directory containing `assistant.sqlite`. On Linux, set `PA_UID` and `PA_GID` to the owner of the mounted data directory if the backend cannot write to it.
 - Compose mounts `backend/config/` read-only for optional local context. Ollama stores downloaded models in a named volume.
 - File and local Git destinations must exist inside the backend container. If you enable those features, use a local Compose override to bind mount the specific directories and map their container paths in `.env`. Keep credentials and private context out of the build context and Git.
@@ -29,10 +29,10 @@ If you override model settings, pull the configured models instead. See [email a
 ## Operate the stack
 
 ```sh
-docker compose --env-file backend/.env ps
-docker compose --env-file backend/.env logs -f frontend backend extractor
-docker compose --env-file backend/.env up -d
-docker compose --env-file backend/.env down
+scripts/production/compose.sh status
+scripts/production/compose.sh logs frontend backend extractor
+scripts/production/compose.sh start
+scripts/production/compose.sh stop
 ```
 
-After editing `backend/.env`, rerun `up -d` to apply the changes. Add `--build` when deploying source or Dockerfile changes. `down` leaves the bind-mounted database and named model volume in place.
+After editing `backend/.env` or deploying source changes, rerun `compose.sh start`. `compose.sh stop` leaves the bind-mounted database and named model volume in place.
