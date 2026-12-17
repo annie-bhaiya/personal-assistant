@@ -54,6 +54,8 @@ export function invitations(
           sequence: c.getFirstPropertyValue("sequence") ?? 0,
           stamp: String(c.getFirstPropertyValue("dtstamp") ?? ""),
           allDay,
+          location: e.location,
+          transparent: c.getFirstPropertyValue("transp") === "TRANSPARENT",
           recurring,
         }),
         description: [

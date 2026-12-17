@@ -1,3 +1,4 @@
+import { mountChat } from "./chat.js";
 const timezone = "Asia/Kolkata";
 const dateKey = new Intl.DateTimeFormat("en-CA", {
   timeZone: timezone,
@@ -29,6 +30,7 @@ const month = new Intl.DateTimeFormat("en-IN", {
 });
 const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const routes = {
+  chat: "Chat",
   calendar: "Calendar",
   review: "Review",
   connections: "Connections",
@@ -40,6 +42,7 @@ const sources = {
   mess: "Mess meals",
 };
 const iconPaths = {
+  chat: '<path d="M4 4h16v13H10l-6 4V4Zm4 5h8m-8 4h5"/>',
   calendar:
     '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18m-13 5h3m4 0h2"/>',
   inbox:
@@ -230,12 +233,14 @@ async function refresh({ quiet = false } = {}) {
     "mail-sorter",
   ];
   if (state.route === "review") jobs.push("verification");
+  if (state.route === "connections") jobs.push("activity");
   state.error = "";
   const pending = jobs.map(async (path, index) => {
     try {
       const result = await api(path);
       if (version !== requestVersion) return;
-      if (index === 0) {
+      if (path === "activity") state.activity = result;
+      else if (index === 0) {
         state.events = result.events;
         state.range = start;
         state.weekError = "";
@@ -259,7 +264,8 @@ async function refresh({ quiet = false } = {}) {
       }
     } catch {
       if (version !== requestVersion) return;
-      if (index === 0)
+      if (path === "activity") state.activity = null;
+      else if (index === 0)
         state.weekError = "The calendar could not load. Try again.";
       else if (index === 1)
         state.reviewError = "Suggestions could not load. Try again.";
@@ -313,6 +319,10 @@ function pageHead(title, description, trailing) {
 
 function render() {
   updateNavigation();
+  if (state.route === "chat") {
+    if (!main.querySelector(".chat")) mountChat(main, h, button);
+    return;
+  }
   const focused =
     main.contains(document.activeElement) &&
     document.activeElement.dataset.focus;
@@ -917,6 +927,8 @@ function proposalPanel() {
     UPDATE: "Update event",
     CANCEL: "Cancel event",
     COMPLETE: "Complete task",
+    UPDATE_TASK: "Update task",
+    REOPEN: "Reopen task",
     SAVE_FILE: "Save file",
     CREATE_ISSUE: "Create issue",
     STAGE_COMMIT: "Commit staged changes",
@@ -1704,6 +1716,42 @@ function connections() {
               state.loaded ? activity.join(" · ") : "Loading sync activity…",
             ),
           ),
+          state.activity &&
+            h(
+              "details",
+              { class: "pipeline-activity" },
+              h("summary", {}, "Chat and mail activity"),
+              state.activity.inference.map((row) =>
+                h(
+                  "p",
+                  {},
+                  row.lane +
+                    " · " +
+                    row.calls +
+                    " calls · " +
+                    row.meanMs +
+                    " ms average · " +
+                    row.failures +
+                    " failed",
+                ),
+              ),
+              state.activity.documents.map((row) =>
+                h("p", {}, row.count + " documents · " + row.status),
+              ),
+              state.activity.stages.map((row) =>
+                h(
+                  "p",
+                  {},
+                  [
+                    row.origin,
+                    row.reason || row.stage,
+                    row.status,
+                    "Attempt " + row.attempts,
+                    row.elapsed != null ? row.elapsed + " ms" : "Running",
+                  ].join(" · "),
+                ),
+              ),
+            ),
           failures.map((job) =>
             h(
               "div",
@@ -1799,7 +1847,8 @@ document.querySelector(".skip").addEventListener("click", (event) => {
 sync.addEventListener("click", () => void queue("sync", "Sync queued."));
 window.addEventListener("hashchange", () => {
   routeChange();
-  if (state.route === "review") void refresh({ quiet: true });
+  if (["review", "connections"].includes(state.route))
+    void refresh({ quiet: true });
 });
 setInterval(() => {
   if (!document.hidden) void refresh({ quiet: true });

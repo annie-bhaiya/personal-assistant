@@ -1,3 +1,4 @@
+import { indexDocuments } from "./documents.js";
 import { simpleParser } from "mailparser";
 import { accountProviders, config, extractorOrigin } from "./config.js";
 import {
@@ -33,13 +34,14 @@ async function ingest(
   receivedDate?: Date,
   sortEligible = true,
   promotionsTab = false,
+  read?: boolean,
 ) {
   const mail = await simpleParser(Buffer.from(raw, "utf8"), {
     maxHtmlLengthToParse: 0,
     skipHtmlToText: true,
     skipTextToHtml: true,
   });
-  const context = persistMail(email, id, mail, receivedDate);
+  const context = persistMail(email, id, mail, receivedDate, read);
   if (context.verification) {
     db.prepare("INSERT OR IGNORE INTO messages VALUES(?,?)").run(email, id);
     return;
@@ -110,6 +112,7 @@ async function gmailMessage(email: string, id: string) {
         )) ||
         false,
       m.labelIds?.includes("CATEGORY_PROMOTIONS"),
+      m.labelIds ? !m.labelIds.includes("UNREAD") : undefined,
     );
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) return;
@@ -151,11 +154,21 @@ export async function syncGmail(email: string) {
       do {
         const data = await api(
           email,
-          `${gmail}/history?${new URLSearchParams({ startHistoryId: history, historyTypes: "messageAdded", ...(page ? { pageToken: page } : {}) })}`,
+          `${gmail}/history?${new URLSearchParams({ startHistoryId: history, ...(page ? { pageToken: page } : {}) })}`,
         );
-        for (const h of data.history ?? [])
+        for (const h of data.history ?? []) {
+          for (const [updates, read] of [
+            [h.labelsAdded, false],
+            [h.labelsRemoved, true],
+          ] as const)
+            for (const item of updates || [])
+              if (item.labelIds?.includes("UNREAD"))
+                db.prepare(
+                  "UPDATE mail_metadata SET is_read=? WHERE message IN (SELECT id FROM email_messages WHERE account_email=? AND provider_id=?)",
+                ).run(Number(read), email, item.message.id);
           for (const m of h.messagesAdded ?? [])
             await gmailMessage(email, m.message.id);
+        }
         next = data.historyId ?? next;
         page = data.nextPageToken ?? "";
       } while (page);
@@ -198,7 +211,7 @@ async function syncMicrosoftFolder(email: string, folder: string) {
   const initial = !setting(key);
   let url =
     setting(key) ??
-    `/v1.0/me/mailFolders/${encodeURIComponent(folder)}/messages/delta?$select=id,receivedDateTime,isDraft&$top=50`;
+    `/v1.0/me/mailFolders/${encodeURIComponent(folder)}/messages/delta?$select=id,receivedDateTime,isDraft,isRead&$top=50`;
   const cutoff = Date.now() - config.INITIAL_SYNC_DAYS * 86400000;
   for (;;) {
     let data: any;
@@ -220,6 +233,10 @@ async function syncMicrosoftFolder(email: string, folder: string) {
         (initial && Date.parse(m.receivedDateTime) < cutoff)
       )
         continue;
+      if (typeof m.isRead === "boolean")
+        db.prepare(
+          "UPDATE mail_metadata SET is_read=? WHERE message IN(SELECT id FROM email_messages WHERE account_email=? AND provider_id=?)",
+        ).run(Number(m.isRead), email, m.id);
       if (
         db
           .prepare("SELECT 1 FROM messages WHERE account=? AND id=?")
@@ -238,6 +255,9 @@ async function syncMicrosoftFolder(email: string, folder: string) {
           m.id,
           raw,
           m.receivedDateTime ? new Date(m.receivedDateTime) : undefined,
+          true,
+          false,
+          m.isRead,
         );
       } catch (e) {
         if (e instanceof ApiError && e.status === 404) continue;
@@ -295,6 +315,8 @@ export async function syncCalendar(email: string) {
         description: (e.description ?? "").slice(0, 10000),
         metadata: JSON.stringify({
           allDay: Boolean(e.start.date && e.end.date),
+          location: e.location,
+          transparent: e.transparency === "transparent",
         }),
       });
     }
@@ -438,9 +460,10 @@ async function rescanText() {
     db.prepare("DELETE FROM settings WHERE key LIKE 'delta:%'").run();
     db.prepare(
       `DELETE FROM events WHERE source='email' AND status='review' AND id NOT IN
-        (SELECT legacy_event_id FROM action_proposals WHERE legacy_event_id IS NOT NULL AND status<>'review')`,
+        (SELECT legacy_event_id FROM action_proposals WHERE legacy_event_id IS NOT NULL)`,
     ).run();
-    db.prepare("DELETE FROM action_proposals WHERE status='review'").run();
+    // A new generation can analyze old messages without invalidating review rows.
+    setSetting("mail:rescan", String(Date.now()));
     schedule();
     db.prepare(
       "UPDATE jobs SET available=? WHERE kind IN ('gmail','microsoft')",
@@ -452,7 +475,13 @@ async function rescanText() {
   }
 }
 
-const busy = { mail: false, calendar: false, action: false, inference: false };
+const busy = {
+  mail: false,
+  calendar: false,
+  action: false,
+  inference: false,
+  index: false,
+};
 
 async function readVerification(id: string) {
   if (!needsVerificationDetails(id)) return;
@@ -503,11 +532,15 @@ export async function work(lane: keyof typeof busy = "mail") {
           )
           AND NOT EXISTS (
             SELECT 1 FROM email_messages e JOIN accounts a ON a.email=e.account_email
-            WHERE jobs.kind='verification-read' AND e.id=jobs.email AND a.reconnect_required=1
+            WHERE jobs.kind IN ('verification-read','sort-trash') AND e.id=jobs.email AND a.reconnect_required=1
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM action_proposals p JOIN accounts a ON a.email=p.account_email
+            WHERE jobs.kind='proposal' AND p.proposal_id=jobs.email AND p.action_type='DRAFT_REPLY' AND a.reconnect_required=1
           )
           AND (CASE WHEN kind IN ('calendar','publish') THEN 'calendar'
                     WHEN kind='agent-mail' THEN 'inference'
-                    WHEN kind IN ('proposal','rag-feedback','sort-trash') THEN 'action' ELSE 'mail' END)=?
+                    WHEN kind IN ('documents','rag-feedback') THEN 'index' WHEN kind IN ('proposal','sort-trash') THEN 'action' ELSE 'mail' END)=?
           ORDER BY kind='rescan-text' DESC, available, id LIMIT 1`,
       )
       .get(Date.now(), lane) as any;
@@ -556,7 +589,16 @@ export async function work(lane: keyof typeof busy = "mail") {
         case "proposal":
           await runProposal(job.email);
           break;
+        case "documents":
+          if (await indexDocuments()) enqueue("documents", "");
+          break;
         case "rag-feedback":
+          for (const m of db
+            .prepare(
+              "SELECT id FROM email_messages WHERE account_email=? AND subject<>'Verification notice' AND NOT EXISTS(SELECT 1 FROM mail_revisions WHERE message=email_messages.id) AND NOT EXISTS (SELECT 1 FROM mail_sort s WHERE s.message_id=email_messages.id AND s.status IN ('pending','trashed','gone')) LIMIT 10",
+            )
+            .all(job.email))
+            indexLexical(sourceMail(String(m.id)));
           await indexEmbeddings(job.email, "");
           break;
         default:
@@ -586,15 +628,18 @@ export async function work(lane: keyof typeof busy = "mail") {
           : message;
       console.error("Job failed", {
         kind: job.kind,
-        email: job.email,
-        error: detail,
+        id: job.id,
+        error: e instanceof Error ? e.name : "unknown",
       });
       db.prepare(
         "UPDATE jobs SET locked=0,attempts=attempts+1,last_error=?,available=? WHERE id=?",
       ).run(
         detail,
         Date.now() +
-          Math.min(3600000, 1000 * 2 ** Math.min(job.attempts + 1, 12)),
+          Math.min(
+            3600000,
+            (1000 + Math.random() * 250) * 2 ** Math.min(job.attempts + 1, 12),
+          ),
         job.id,
       );
     }
@@ -604,6 +649,11 @@ export async function work(lane: keyof typeof busy = "mail") {
 }
 export function schedule({ immediately = false } = {}) {
   scheduleVerificationMail();
+  if (
+    process.env.CHAT_DOCUMENT_ROOTS ||
+    db.prepare("SELECT 1 FROM documents").get()
+  )
+    enqueue("documents", "");
   for (const [email, service] of accountProviders) {
     const stored = account(email);
     if (!stored || stored.reconnect_required) continue;

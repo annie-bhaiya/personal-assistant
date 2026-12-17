@@ -1,3 +1,4 @@
+import { chat, recoverChat } from "./chat.js";
 import express from "express";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
@@ -76,6 +77,7 @@ app.use(
   rateLimit({ windowMs: 60000, limit: 120 }),
 );
 app.use(express.json({ limit: "256kb" }));
+app.use("/api/chat", chat);
 async function extractorStatus() {
   const upstream = await fetch(new URL("/ready", extractorOrigin), {
     redirect: "error",
@@ -91,6 +93,22 @@ async function extractorStatus() {
     .parse(await upstream.json());
 }
 
+app.get("/api/activity", (_req, res) => {
+  const stages = db
+    .prepare(
+      "SELECT r.origin,s.stage,s.status,s.attempts,s.elapsed,s.reason,s.started FROM run_steps s JOIN runs r ON r.id=s.run ORDER BY s.started DESC LIMIT 20",
+    )
+    .all();
+  const inference = db
+    .prepare(
+      "SELECT lane,count(*) calls,round(avg(elapsed)) meanMs,sum(outcome<>'ok') failures FROM inference_activity GROUP BY lane",
+    )
+    .all();
+  const documents = db
+    .prepare("SELECT status,count(*) count FROM documents GROUP BY status")
+    .all();
+  res.json({ stages, inference, documents });
+});
 app.get("/api/status", async (_req, res) => {
   const local = { pollIntervalSeconds: config.POLL_INTERVAL_SECONDS };
   if (!config.OLLAMA_SERVICE_KEY) {
@@ -458,9 +476,11 @@ export function start() {
   server.once("listening", () => {
     try {
       recoverExecutions();
+      recoverChat();
       db.prepare("UPDATE jobs SET locked=0").run();
       db.prepare("DELETE FROM jobs WHERE kind='renew'").run();
       schedule();
+      scheduleIndex();
     } catch (error) {
       reportWorkerError(error);
       process.exitCode = 1;
@@ -472,10 +492,12 @@ export function start() {
       void work("calendar").catch(reportWorkerError);
       void work("action").catch(reportWorkerError);
       void work("inference").catch(reportWorkerError);
+      void work("index").catch(reportWorkerError);
     }, 1000);
     scheduler = setInterval(() => {
       try {
         schedule();
+        scheduleIndex();
       } catch (error) {
         reportWorkerError(error);
       }
@@ -504,4 +526,16 @@ export function start() {
     process.exitCode = 1;
   });
   return server;
+}
+function scheduleIndex() {
+  for (const email of accountProviders.keys())
+    if (
+      config.OLLAMA_SERVICE_KEY &&
+      db
+        .prepare(
+          "SELECT 1 FROM email_messages WHERE account_email=? AND subject<>'Verification notice' LIMIT 1",
+        )
+        .get(email)
+    )
+      enqueue("rag-feedback", email);
 }

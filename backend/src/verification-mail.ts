@@ -31,7 +31,7 @@ export function saveVerification(
 export function verificationInbox() {
   return db
     .prepare(
-      `SELECT e.received_at,COALESCE(NULLIF(i.organization,''),e.sender) AS organization,d.payload
+      `SELECT e.id AS noticeId,e.account_email AS account,e.received_at,COALESCE(NULLIF(i.organization,''),e.sender) AS organization,d.payload
     FROM email_messages e
     LEFT JOIN verification_details d ON d.message_id=e.id
     LEFT JOIN mail_sender_identity i ON i.message_id=e.id

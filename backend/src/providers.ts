@@ -14,7 +14,9 @@ export function googleClient() {
   );
 }
 const msBase = `https://login.microsoftonline.com/${config.MICROSOFT_TENANT}/oauth2/v2.0`;
-export const msScopes = "offline_access openid email User.Read Mail.ReadWrite";
+export const msScopes =
+  "offline_access openid email User.Read Mail.ReadWrite" +
+  (process.env.CHAT_MICROSOFT_SEND === "1" ? " Mail.Send" : "");
 const gmailModify = "https://www.googleapis.com/auth/gmail.modify";
 const gmailFullAccess = "https://mail.google.com/";
 const gmailScope =
@@ -76,13 +78,19 @@ async function msToken(params: Record<string, string>) {
     }),
     signal: AbortSignal.timeout(30000),
   });
+  if (
+    !r.ok &&
+    params.grant_type === "refresh_token" &&
+    (await r.json().catch(() => null))?.error === "invalid_grant"
+  )
+    throw new ReconnectRequiredError();
   if (!r.ok) throw new Error(`Microsoft token exchange failed (${r.status})`);
   return r.json() as Promise<any>;
 }
 export class OAuthConsentError extends Error {}
 export class ReconnectRequiredError extends Error {
   constructor() {
-    super("Reconnect this Google account to resume sync.");
+    super("Reconnect this account to resume sync.");
   }
 }
 
@@ -211,6 +219,12 @@ export async function api(
       const fresh = await msToken({
         grant_type: "refresh_token",
         refresh_token: tokens.refresh_token,
+      }).catch((e) => {
+        if (e instanceof ReconnectRequiredError)
+          db.prepare(
+            "UPDATE accounts SET reconnect_required=1 WHERE email=? AND tokens=?",
+          ).run(email, row.tokens);
+        throw e;
       });
       tokens = {
         ...tokens,
@@ -242,5 +256,7 @@ export async function api(
   });
   if (!response.ok) throw new ApiError(response.status);
   if (raw) return response.text();
-  return response.status === 204 ? null : response.json();
+  return response.status === 204 || response.status === 202
+    ? null
+    : response.json();
 }

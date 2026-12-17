@@ -23,3 +23,5 @@ The backend polls providers, queues durable jobs, and owns storage and policy de
 | [`specs/`](../specs/product.md) | Product behavior across services |
 
 Read the [backend architecture](../backend/docs/architecture.md) for sync, review, publication, and storage details.
+
+Chat shares the backend's SQLite connection and policy services with incoming mail. The same-origin Chat router validates structured actions and stores tab-scoped previews, receipts and original conversation turns. The extractor handles routing and citation selection locally. A separate index lane refreshes configured documents and compatible embedding generations. Public search uses an optional backend adapter. Incoming mail never searches Chat history, document collections or the public web. See [operations](../backend/docs/operations.md) and the [Chat API](../backend/specs/api.md).

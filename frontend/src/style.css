@@ -1174,3 +1174,13 @@ dialog::backdrop {
     }
   }
 }
+.pipeline-activity {
+  padding: 16px 22px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.pipeline-activity summary {
+  color: var(--accent);
+  font-weight: 700;
+  cursor: pointer;
+}

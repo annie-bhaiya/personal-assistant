@@ -10,7 +10,8 @@ import { type SenderKind } from "./mail-triage.js";
 
 export type Proposal = {
   proposal_id: string;
-  source_message_id: string;
+  source_message_id: string | null;
+  owner_turn: string | null;
   account_email: string;
   domain: Domain;
   risk_tier: string;
@@ -88,6 +89,35 @@ export function sourceMail(id: string): AgentMail {
   };
 }
 
+export function ownerSource(turn: string, account: string): AgentMail {
+  const message = db
+    .prepare(
+      "SELECT body,created FROM chat_messages WHERE turn=? AND role='owner'",
+    )
+    .get(turn);
+  if (!message) throw new ProposalError("Owner turn unavailable");
+  return {
+    id: "owner:" + turn,
+    providerId: "owner:" + turn,
+    account,
+    thread: turn,
+    sender: account,
+    senderName: "Owner",
+    senderKind: "unknown",
+    organization: "",
+    replyTo: account,
+    verification: false,
+    subject: "Owner request",
+    receivedAt: new Date(Number(message.created)).toISOString(),
+    body: JSON.parse(String(message.body)).text,
+    attachments: [],
+  };
+}
+export function proposalSource(row: Proposal) {
+  return row.owner_turn
+    ? ownerSource(row.owner_turn, row.account_email)
+    : sourceMail(row.source_message_id!);
+}
 export function calendarEvent(
   mail: AgentMail,
   id: string,
@@ -105,7 +135,9 @@ export function calendarEvent(
     status,
     description: [
       operation.location,
-      "Evidence from email: " + operation.evidence,
+      (mail.id.startsWith("owner:")
+        ? "Owner request: "
+        : "Evidence from email: ") + operation.evidence,
     ]
       .filter(Boolean)
       .join("\n"),
@@ -127,7 +159,7 @@ export function stageProposal(
   const { op, checks } = validateProposal(domain, payload, mail, citations);
   const { evidence, citations: cited, ...semantics } = op;
   const id = hash(JSON.stringify([mail.id, domain, semantics]));
-  if (getProposal(id)) return;
+  if (getProposal(id)) return id;
   let legacyId: string | null = null;
   if (domain === "calendar" && op.action_type === "CREATE" && "start" in op) {
     const event = calendarEvent(mail, id, op, "review");
@@ -150,11 +182,11 @@ export function stageProposal(
   db.prepare(
     `INSERT INTO action_proposals
     (proposal_id,source_message_id,account_email,domain,risk_tier,action_type,payload_json,
-      evidence_quote,rag_citations_json,policy_checks_json,legacy_event_id)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+      evidence_quote,rag_citations_json,policy_checks_json,legacy_event_id,owner_turn)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
   ).run(
     id,
-    mail.id,
+    mail.id.startsWith("owner:") ? null : mail.id,
     mail.account,
     domain,
     injection || domain === "github" || domain === "local_file"
@@ -168,7 +200,9 @@ export function stageProposal(
     JSON.stringify(cited),
     JSON.stringify({ ...checks, injection_flag: injection }),
     legacyId,
+    mail.id.startsWith("owner:") ? mail.id.slice(6) : null,
   );
+  return id;
 }
 
 export const decisionSchema = z.discriminatedUnion("decision", [
@@ -210,7 +244,7 @@ export function decideProposal(id: string, decision: Decision) {
     return viewProposal(row);
   if (!["review", "edited", "failed"].includes(row.status))
     throw new ProposalError("This proposal is no longer open for review");
-  const mail = sourceMail(row.source_message_id);
+  const mail = proposalSource(row);
   const old = JSON.parse(row.payload_json) as Operation;
   const previousChecks = JSON.parse(row.policy_checks_json);
   const candidate =
@@ -227,6 +261,13 @@ export function decideProposal(id: string, decision: Decision) {
   let payload = old;
   if (decision.decision !== "dismiss") {
     const validation = validateProposal(row.domain, candidate, mail);
+    if (
+      previousChecks.source_revision &&
+      previousChecks.source_revision !== validation.checks.source_revision
+    )
+      throw new ProposalError(
+        "The source has changed. Review the new request.",
+      );
     payload = validation.op;
     checks = {
       ...validation.checks,
@@ -237,7 +278,7 @@ export function decideProposal(id: string, decision: Decision) {
       previousChecks.target_version !== checks.target_version
     )
       throw new ProposalError(
-        "The target event changed. Recheck the details and save an edit before approving.",
+        "The target changed. Recheck the details and save an edit before approving.",
       );
     if (decision.decision === "approve") {
       if (payload.action_type === "STAGE_COMMIT")
@@ -259,21 +300,22 @@ export function decideProposal(id: string, decision: Decision) {
       : decision.decision === "edit"
         ? "edited"
         : "dismissed";
-  db.exec("BEGIN");
+  db.exec("SAVEPOINT decision");
   try {
     db.prepare(
       "UPDATE action_proposals SET status=?,payload_json=?,policy_checks_json=?,execution_error=NULL,updated_at=CURRENT_TIMESTAMP WHERE proposal_id=?",
     ).run(status, JSON.stringify(payload), JSON.stringify(checks), id);
-    db.prepare(
-      "INSERT INTO review_feedback(proposal_id,domain,account_email,decision,email_summary,final_payload_json) VALUES(?,?,?,?,?,?)",
-    ).run(
-      id,
-      row.domain,
-      row.account_email,
-      status,
-      (mail.subject + "\n" + row.evidence_quote).slice(0, 1500),
-      status === "dismissed" ? null : JSON.stringify(payload),
-    );
+    if (!row.owner_turn)
+      db.prepare(
+        "INSERT INTO review_feedback(proposal_id,domain,account_email,decision,email_summary,final_payload_json) VALUES(?,?,?,?,?,?)",
+      ).run(
+        id,
+        row.domain,
+        row.account_email,
+        status,
+        (mail.subject + "\n" + row.evidence_quote).slice(0, 1500),
+        status === "dismissed" ? null : JSON.stringify(payload),
+      );
     if (status === "dismissed" && row.legacy_event_id)
       db.prepare(
         "UPDATE events SET status='dismissed',updated=? WHERE id=?",
@@ -282,9 +324,9 @@ export function decideProposal(id: string, decision: Decision) {
       saveEvent(calendarEvent(mail, row.legacy_event_id, payload, "review"));
     if (status === "approved") enqueue("proposal", id);
     if (config.OLLAMA_SERVICE_KEY) enqueue("rag-feedback", row.account_email);
-    db.exec("COMMIT");
+    db.exec("RELEASE decision");
   } catch (error) {
-    db.exec("ROLLBACK");
+    db.exec("ROLLBACK TO decision; RELEASE decision");
     throw error;
   }
   return viewProposal(getProposal(id)!);

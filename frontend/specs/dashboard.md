@@ -17,3 +17,11 @@ The browser uses hash links for the views and for review-item deep links. Keep t
 Active navigation, form fields, and interactive controls must remain usable with keyboard navigation. Identify event sources and states with text or accessible labels in addition to color.
 
 See the [product specification](../../specs/product.md) and the [API contract](../../backend/specs/api.md).
+
+## Chat
+
+Open `#chat` for a local conversation. New chat inherits earlier original messages through a fixed sequence boundary. History opens the original conversation. Use Enter to send or Shift+Enter for a newline. The Tools picker uses the backend registry and remains usable when free-text inference fails. Web submits public search wording and Documents searches configured local collections.
+
+Auto can answer meal and event questions from the mess menu and synced calendar. Expand the source below an answer to see the underlying record and available controls. Equally ranked calendar matches stay visible for selection.
+
+Review the exact preview before each write. Saving a proposal leaves it in Review. Approval queues execution. Sending a tracked mailbox draft always has a separate confirmation. A private verification card requires a fresh lookup. Inherited previews are inactive.

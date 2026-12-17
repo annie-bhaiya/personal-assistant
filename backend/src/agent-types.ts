@@ -76,6 +76,24 @@ export const operations = {
         ...shared,
       })
       .strict(),
+    z
+      .object({
+        action_type: z.literal("REOPEN"),
+        todo_id: identifier,
+        ...shared,
+      })
+      .strict(),
+    z
+      .object({
+        action_type: z.literal("UPDATE_TASK"),
+        todo_id: identifier,
+        title,
+        due_at: datetime.nullable(),
+        priority: z.enum(["low", "medium", "high"]),
+        project_tag: z.string().max(100).nullable(),
+        ...shared,
+      })
+      .strict(),
   ]),
   local_file: z
     .object({
@@ -127,11 +145,20 @@ export const operations = {
     .strict(),
 };
 export type Operation = z.infer<(typeof operations)[Domain]>;
+// Reopening and editing tasks are owner actions and cannot be proposed by mail.
+export function mailOperation(domain: Domain) {
+  return domain === "todo"
+    ? z.discriminatedUnion("action_type", [
+        operations.todo.options[0],
+        operations.todo.options[1],
+      ])
+    : operations[domain];
+}
 export const specialistSchema = (domain: Domain) =>
   z
     .object({
       _verification: z.string().max(1000),
-      operations: z.array(operations[domain]).max(10),
+      operations: z.array(mailOperation(domain)).max(10),
     })
     .strict();
 export const agentInput = z.object({
@@ -157,12 +184,7 @@ export const agentInput = z.object({
 export type AgentInput = z.infer<typeof agentInput>;
 
 export function matchesEvidence(evidence: string, parts: string[]) {
-  const normalize = (value: string) => value.replace(/\s+/g, " ").trim();
-  const snippet = normalize(evidence);
   return (
-    snippet.length >= 3 &&
-    parts.some(
-      (part) => part.includes(evidence) || normalize(part).includes(snippet),
-    )
+    evidence.trim().length >= 3 && parts.some((part) => part.includes(evidence))
   );
 }

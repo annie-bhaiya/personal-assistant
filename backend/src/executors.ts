@@ -1,9 +1,10 @@
+import { track, grant } from "./chat-provider.js";
 import { lstat, readFile, realpath, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { config } from "./config.js";
 import {
   db,
-  enqueue,
+  account,
   enqueueCalendarPublish,
   saveEvent,
   unseal,
@@ -14,7 +15,7 @@ import {
   provider,
   ReconnectRequiredError,
 } from "./providers.js";
-import { getProposal, sourceMail, calendarEvent } from "./proposals.js";
+import { getProposal, proposalSource, calendarEvent } from "./proposals.js";
 import {
   fileRoots,
   pathSegments,
@@ -208,14 +209,18 @@ export async function runProposal(id: string) {
       .run(status, ref, error, id);
   let remoteStarted = false;
   try {
-    const mail = sourceMail(row.source_message_id);
+    const mail = proposalSource(row);
     const { op, checks } = validateProposal(
       row.domain,
       JSON.parse(row.payload_json),
       mail,
     );
     const approved = JSON.parse(row.policy_checks_json);
-    if (checks.target_version !== approved.target_version)
+    if (
+      (approved.source_revision &&
+        checks.source_revision !== approved.source_revision) ||
+      checks.target_version !== approved.target_version
+    )
       throw new ProposalError("The target changed after approval");
     switch (op.action_type) {
       case "SAVE_FILE":
@@ -232,8 +237,13 @@ export async function runProposal(id: string) {
         finish("executed", await createIssue(op, id));
         return;
       case "DRAFT_REPLY":
+        if (account(mail.account)?.reconnect_required)
+          throw new ReconnectRequiredError();
+        grant(mail.account);
         remoteStarted = true;
-        finish("executed", await createDraft(op, mail, id));
+        const draftId = await createDraft(op, mail, id);
+        track(mail.account, draftId);
+        finish("executed", draftId);
         return;
     }
     db.exec("BEGIN");
@@ -265,11 +275,16 @@ export async function runProposal(id: string) {
           } else saveEvent(event);
         }
         enqueueCalendarPublish();
-      } else if (op.action_type === "COMPLETE") {
+      } else if (op.action_type === "UPDATE_TASK") {
         ref = op.todo_id;
         db.prepare(
-          "UPDATE todos SET status='completed',updated_at=CURRENT_TIMESTAMP WHERE todo_id=?",
-        ).run(ref);
+          "UPDATE todos SET title=?,due_at=?,priority=?,project_tag=?,updated_at=CURRENT_TIMESTAMP WHERE todo_id=?",
+        ).run(op.title, op.due_at, op.priority, op.project_tag, ref);
+      } else if (op.action_type === "COMPLETE" || op.action_type === "REOPEN") {
+        ref = op.todo_id;
+        db.prepare(
+          "UPDATE todos SET status=?,updated_at=CURRENT_TIMESTAMP WHERE todo_id=?",
+        ).run(op.action_type === "COMPLETE" ? "completed" : "open", ref);
       } else if ("priority" in op) {
         db.prepare(
           "INSERT OR IGNORE INTO todos(todo_id,account_email,title,due_at,priority,project_tag) VALUES(?,?,?,?,?,?)",
@@ -290,8 +305,8 @@ export async function runProposal(id: string) {
     }
   } catch (error) {
     if (error instanceof ReconnectRequiredError) {
-      finish("failed", null, error.message);
-      return;
+      finish("approved", null, "Waiting for mailbox consent.");
+      throw error;
     }
     const rejected =
       error instanceof ProposalError ||

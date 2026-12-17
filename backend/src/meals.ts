@@ -103,16 +103,17 @@ export const common = {
     "Salad: beetroot, onion, carrot, tomato, cucumber, lemon and pickle",
   ],
 };
+export const servings = [
+  [0, "Breakfast", 7, 30],
+  [1, "Lunch", 12, 0],
+  [2, "Dinner", 19, 30],
+] as const;
 export function meals(from: string, to: string) {
   const result = [];
   let day = DateTime.fromISO(from).setZone(zone).startOf("day");
   const end = DateTime.fromISO(to).setZone(zone);
   for (; day < end; day = day.plus({ days: 1 })) {
-    for (const [i, name, hour, minute] of [
-      [0, "Breakfast", 7, 30],
-      [1, "Lunch", 12, 0],
-      [2, "Dinner", 19, 30],
-    ] as const) {
+    for (const [i, name, hour, minute] of servings) {
       const start = day.set({ hour, minute });
       const finish = start.plus({ hours: 2 });
       if (

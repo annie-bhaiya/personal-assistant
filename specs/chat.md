@@ -98,7 +98,7 @@ An `Event` card contains `{id,title,start:time,end:time,allDay:boolean,source,st
 | Action | Effect | Input dialog | Required input and options | Success data and presentation |
 | --- | --- | --- | --- | --- |
 | `calendar.agenda` — day, week or date-range schedule | read-only | Scope | `{range,account?,source?:google/invitation/email/meal}` | `{timezone,events:[Event]}` in chronological order with day headings |
-| `calendar.find` — filter event occurrences | read-only | Scope | `{range,account?,source?,titleContains?,locationContains?,weekdays?:[weekday],order?:earliest/latest}` | `{events:[Event],coverage}` as dated occurrences with IDs |
+| `calendar.find` — filter event occurrences | read-only | Scope | `{range,account?,source?,query?,titleContains?,locationContains?,weekdays?:[weekday],order?:earliest/latest}` | `{events:[Event],coverage}` as dated occurrences with IDs |
 | `calendar.freeSlots` — find continuous free time | read-only | Scope | `{range,accounts:[account],minutes:positiveInteger,weekdays?:[weekday],window:{from:HH:mm,to:HH:mm},limit?:integer}` | `{slots:[{start:time,end:time}],timezone,coverage}` as earliest nonoverlapping slots of requested length. Subtract the union of confirmed busy intervals, excluding transparent meals. |
 | `calendar.detail` — inspect one occurrence | read-only | Choice | `{eventId}` from agenda or review | `Event` detail card with source and status |
 | `calendar.pending` — list invitation and legacy email candidates | read-only | None | `{account?}` | `[Event]` as review cards with eligible decisions |

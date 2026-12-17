@@ -384,6 +384,16 @@ test("router creates a review draft, owner edit stays pending, approved work is 
             all_day: false,
             location: null,
             evidence,
+            citations: [],
+          },
+          {
+            action_type: "CREATE",
+            title: "Invalid citation",
+            start,
+            end,
+            all_day: false,
+            location: null,
+            evidence,
             citations: ["fabricated"],
           },
         ],
@@ -593,6 +603,7 @@ test("GitHub and reply execution use the approved destination and draft-only tra
   const evidence = mail.body;
   const dates = {
     access_token: "fake",
+    scope: "https://www.googleapis.com/auth/gmail.modify",
     refresh_token: "fake",
     expiry_date: Date.now() + 3600000,
   };

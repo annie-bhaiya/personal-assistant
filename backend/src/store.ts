@@ -1,3 +1,4 @@
+import { migrate } from "./migrations.js";
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -44,6 +45,7 @@ if (
     WHERE kind IN ('gmail','calendar','publish') AND last_error='invalid_grant';
     COMMIT;`);
 initializeAgentStorage(db);
+migrate(db);
 seedEntities(db);
 export function setting(key: string) {
   return (

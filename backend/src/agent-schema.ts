@@ -55,7 +55,7 @@ export function initializeAgentStorage(db: DatabaseSync) {
       canonical_name TEXT NOT NULL, aliases_json TEXT NOT NULL, summary TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS action_proposals (
-      proposal_id TEXT PRIMARY KEY, source_message_id TEXT NOT NULL REFERENCES email_messages(id),
+      proposal_id TEXT PRIMARY KEY, source_message_id TEXT REFERENCES email_messages(id),owner_turn TEXT,
       account_email TEXT NOT NULL, domain TEXT NOT NULL, risk_tier TEXT NOT NULL, action_type TEXT NOT NULL,
       payload_json TEXT NOT NULL, evidence_quote TEXT NOT NULL, rag_citations_json TEXT NOT NULL,
       policy_checks_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'review',

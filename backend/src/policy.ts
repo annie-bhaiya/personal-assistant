@@ -1,3 +1,4 @@
+import { digest, revision } from "./harness.js";
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { DateTime } from "luxon";
@@ -70,6 +71,7 @@ export function validateProposal(
   mail: AgentMail,
   allowedCitations?: string[],
 ) {
+  if (mail.verification) fail("Verification messages are private");
   const parsed = operations[domain].safeParse(input);
   if (!parsed.success) return fail("Invalid proposal fields");
   const op: Operation = parsed.data;
@@ -91,10 +93,12 @@ export function validateProposal(
     evidence_verified: true;
     allowlist_passed: boolean;
     conflicts: string[];
-    target_version?: number;
+    target_version?: number | string;
+    source_revision?: string;
     target_title?: string;
   } = {
     evidence_verified: true,
+    source_revision: revision(mail),
     allowlist_passed: true,
     conflicts: [],
   };
@@ -150,15 +154,26 @@ export function validateProposal(
         .map((row) => String(row.id));
     }
   }
-  if (
-    op.action_type === "COMPLETE" &&
-    !db
+  if ("todo_id" in op) {
+    const status = op.action_type === "REOPEN" ? "completed" : "open";
+    const task = db
       .prepare(
-        "SELECT 1 FROM todos WHERE todo_id=? AND account_email=? AND status='open'",
+        "SELECT * FROM todos WHERE todo_id=? AND account_email=? AND status=?",
       )
-      .get(op.todo_id, mail.account)
-  )
-    fail("Only an open task in this mailbox can be completed");
+      .get(op.todo_id, mail.account, status);
+    if (!task) fail("Choose an eligible task in this mailbox");
+    if (
+      !mail.id.startsWith("owner:") &&
+      db
+        .prepare(
+          "SELECT 1 FROM todos WHERE account_email=? AND status=? AND lower(title)=lower(?) AND todo_id<>?",
+        )
+        .get(mail.account, status, task!.title, op.todo_id)
+    )
+      fail("Ambiguous task");
+    checks.target_title = String(task!.title);
+    checks.target_version = digest(task);
+  }
   if (
     "due_at" in op &&
     op.due_at &&

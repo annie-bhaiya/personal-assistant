@@ -43,6 +43,7 @@ export type MailAttachment = {
   mime: string;
   text: string;
   data: string | null;
+  digest?: string;
 };
 export type AgentMail = ReturnType<typeof persistMail>;
 
@@ -51,6 +52,7 @@ export function persistMail(
   providerId: string,
   mail: ParsedMail,
   providerDate?: Date,
+  read?: boolean,
 ) {
   const id = hash(JSON.stringify([account, providerId]));
   const refs = (
@@ -123,16 +125,28 @@ export function persistMail(
         /^(text\/(plain|markdown|csv|tab-separated-values)|application\/json)$/i.test(
           item.contentType,
         );
+      const text = plain
+        ? item.content.toString("utf8", 0, 16000).slice(0, 4000)
+        : "";
+      if (hasVerificationSecret(name, text))
+        return {
+          id: String(index + 1),
+          name: "Private attachment",
+          mime: item.contentType,
+          text: "",
+          data: null,
+        };
       bytes += item.size;
       return {
         id: String(index + 1),
         name,
         mime: item.contentType,
-        text: plain
-          ? item.content.toString("utf8", 0, 16000).slice(0, 4000)
-          : "",
+        digest: hash(item.content.toString("base64")),
+        text,
         data:
-          config.ALLOWED_FILE_ROOTS && item.size > 0 && bytes <= 8 * 1024 * 1024
+          (config.ALLOWED_FILE_ROOTS || config.AGENT_REPLY_DRAFTS === "1") &&
+          item.size > 0 &&
+          bytes <= 8 * 1024 * 1024
             ? seal(item.content.toString("base64"))
             : null,
       };
@@ -140,7 +154,7 @@ export function persistMail(
   db.prepare(
     `INSERT INTO email_messages VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET thread_id=excluded.thread_id, attachments_json=excluded.attachments_json,
-      subject=excluded.subject,current_turn_text=excluded.current_turn_text,quoted_history_text=excluded.quoted_history_text`,
+      sender=excluded.sender,reply_to=excluded.reply_to,subject=excluded.subject,current_turn_text=excluded.current_turn_text,quoted_history_text=excluded.quoted_history_text`,
   ).run(
     id,
     providerId,
@@ -154,14 +168,30 @@ export function persistMail(
     subject,
     receivedAt,
     body,
-    verification ? "" : quoted.slice(0, 16000),
+    verification || hasVerificationSecret("", quoted)
+      ? ""
+      : quoted.slice(0, 16000),
     JSON.stringify(attachments),
   );
   db.prepare(
     `INSERT INTO mail_sender_identity VALUES(?,?,?,?) ON CONFLICT(message_id) DO UPDATE SET
      sender_name=excluded.sender_name,sender_kind=excluded.sender_kind,organization=excluded.organization`,
   ).run(id, identity.senderName, identity.senderKind, identity.organization);
+  const recipients = (field: ParsedMail["to"]) =>
+    JSON.stringify(
+      [field ?? []]
+        .flat()
+        .flatMap((v) => v.value.map((a) => mailbox(a.address)))
+        .filter(Boolean),
+    );
+  db.prepare("INSERT OR REPLACE INTO mail_metadata VALUES(?,?,?,?)").run(
+    id,
+    recipients(mail.to),
+    recipients(mail.cc),
+    read == null ? null : Number(read),
+  );
   if (verification) {
+    db.prepare("DELETE FROM mail_revisions WHERE message=?").run(id);
     if (sender !== account)
       saveVerification(
         id,

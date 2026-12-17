@@ -38,7 +38,12 @@ export function gitSnapshot(repo: string) {
     throw new ProposalError(
       "Stage the intended changes in the local Git index before approving",
     );
-  return { directory, parent, tree };
+  return {
+    directory,
+    parent,
+    tree,
+    paths: git(directory, "diff", "--cached", "--name-only").split("\n"),
+  };
 }
 
 export function stageCommit(
